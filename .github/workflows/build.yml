@@ -25,11 +25,15 @@ on:
         default: true
   push:
     branches: [main]
+    # push 只做校验，不跑完整构建：一次全量编译 2 小时，改个注释不该占掉
+    # 一次构建额度，还会把真正的发版构建堵在队列里。
     paths: ['scripts/**', '.github/workflows/build.yml']
 
 concurrency:
   group: build
-  cancel-in-progress: false
+  # 同一时刻只保留一个 build。新触发到来时取消旧的排队/进行中任务——
+  # 否则每次 push 都会排出一个 2 小时的新 build，串行堆积。
+  cancel-in-progress: true
 
 permissions:
   contents: write
@@ -44,7 +48,21 @@ env:
   SCCACHE_CACHE_SIZE: 5G
 
 jobs:
+  # 改脚本时先跑这个，几秒出结果，不启动 2 小时的编译
+  lint:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 语法检查
+        run: |
+          bash -n scripts/build.sh
+          python3 -m py_compile scripts/*.py
+          python3 -c "import yaml,sys; yaml.safe_load(open('.github/workflows/build.yml'))"
+          echo "语法检查通过"
+
   build:
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     # 全平台 Zed 编译在 cachyos-v3 容器里约 1.5–2.5h，留足余量
     timeout-minutes: 350
@@ -78,15 +96,17 @@ jobs:
           # 镜像 = 构建时快照，仓库已是 openssl4；只用 -Syy 拉到新版 openssl
           # 会破坏旧 curl/cryptsetup 依赖链，必须 -Syu 整体升级
           pacman -Syu --noconfirm
-          # 不装 arch 源的 rust：Zed 的 rust-toolchain.toml 锁 1.100.0 且需要
-          # wasm32-wasip2 / wasm32-unknown-unknown 目标，仓库版滚动 rust 两者都不保证。
-          # 统一走 rustup 装 rust-toolchain.toml 指定的工具链。
+          # 构建依赖照官方 script/linux 的 Arch 分支（权威列表），另加
+          # rustup 流程所需与打包工具。不装 arch 源的 rust：
+          # Zed 的 rust-toolchain.toml 锁 1.100.0 且需要 wasm32 目标，
+          # 仓库版滚动 rust 不保证版本，统一走 rustup。
           pacman -S --noconfirm --needed \
-            github-cli git sudo jq zstd curl ca-certificates \
-            base-devel clang cmake llvm lld python \
-            gtk3 libxkbcommon wayland libx11 libxcb libegl libglvnd \
-            openssl fontconfig freetype2 alsa-lib \
-            unzip binutils rsync sccache
+            gcc clang lld llvm musl cmake pkgconf \
+            alsa-lib fontconfig glib2 libva wayland libgit2 \
+            libxcb libxkbcommon-x11 openssl zstd sqlite pipewire \
+            xdg-desktop-portal \
+            git curl jq ca-certificates sudo python \
+            unzip binutils rsync sccache github-cli base-devel
           useradd -m builder
 
       - uses: actions/checkout@v4
@@ -182,11 +202,13 @@ jobs:
             /home/builder/.cache/sccache
             /home/builder/.cargo/registry
             /home/builder/.cargo/git
-          # 不按版本分 key：sccache 自己按对象内容校验，跨版本复用安全；
-          # 按版本分会每次冷启动，等于没有缓存
-          key: zed-sccache-${{ runner.os }}-v1
+          # key 里带 run_id：每次运行的缓存内容都不同（sccache 累积新对象），
+# 用固定 key 会导致首次保存后 cache-hit 永远为 true、save 步骤被跳过，
+# 缓存冻结在第一次的状态，后续新增的编译对象永远进不了缓存。
+# restore-keys 用前缀匹配，保证总能命中最近一次（不管哪个 run）的缓存。
+          key: zed-sccache-${{ runner.os }}-v1-${{ github.run_id }}
           restore-keys: |
-            zed-sccache-${{ runner.os }}-
+            zed-sccache-${{ runner.os }}-v1-
 
       - name: 恢复 target 增量目录
         if: steps.need.outputs.skip != 'true'
@@ -194,10 +216,11 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: /tmp/zedg-build/zed/target
-          key: zed-target-${{ runner.os }}-${{ steps.ver.outputs.version }}
-          # 未命中当前版本就退到最近的旧版本 target，cargo 会自行判定哪些
-          # 编译单元失效重编，其余直接复用
+          # 同上：key 带 run_id 保证每轮都能保存新状态；
+          # restore 先精确匹配当前版本，再退到任意最近版本
+          key: zed-target-${{ runner.os }}-${{ steps.ver.outputs.version }}-${{ github.run_id }}
           restore-keys: |
+            zed-target-${{ runner.os }}-${{ steps.ver.outputs.version }}-
             zed-target-${{ runner.os }}-
 
       - name: 注入 v3 到 makepkg.conf（C/C++ 依赖用）
