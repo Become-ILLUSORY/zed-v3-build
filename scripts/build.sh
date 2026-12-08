@@ -13,6 +13,10 @@
 #   FORCE_REBUILD  置 1 无视产物缓存强制重编
 #   SCCACHE_ENABLED 默认 1
 set -euo pipefail
+# BUILD_TRACE=1 时打印每一步（定位无输出秒退用），正常构建不产生噪音
+[[ "${BUILD_TRACE:-0}" == "1" ]] && set -x
+# 任何未捕获错误都打印行号，避免 set -e 静默退出看不出位置
+trap 'echo "!! 构建失败：第 $LINENO 行，退出码 $?（命令: $BASH_COMMAND）" >&2' ERR
 
 ZED_REPO="${ZED_REPO:-zed-industries/zed}"
 I18N_REPO="${I18N_REPO:-x6nux-oss/zed-globalization}"
@@ -106,7 +110,16 @@ log "注入 x86-64-v3"
 
 # Rust 侧：cachyos/cachyos-v3 镜像只是把 pacman 源换成 v3 优化仓库，
 # /etc/makepkg.conf 仍是 Arch 默认 -march=x86-64，且它根本不管 Rust。
-export RUSTFLAGS="-C target-cpu=x86-64-v3 ${RUSTFLAGS:-}"
+# 链接参数照抄上游 02-build.yml（-fuse-ld=lld + rpath $ORIGIN/../lib/zedg）：
+# 上游用这套配置稳定编译，缺了它会和上游的链接行为不一致。
+export RUSTFLAGS="-C target-cpu=x86-64-v3 \
+-C link-arg=-fuse-ld=lld \
+-C link-args=-Wl,--disable-new-dtags,-rpath,\$ORIGIN/../lib/zedg \
+${RUSTFLAGS:-}"
+
+# 上游 issue #30：gcc-11 对 webrtc-sys 的 C++ 头报错，固定 clang++
+export CC=clang
+export CXX=clang++
 
 # C/C++ 依赖（webrtc-sys、llama.cpp 等）走 makepkg.conf。
 # -mtune 固定 generic：只影响调度不影响 ISA，避免引入 AVX-512。
