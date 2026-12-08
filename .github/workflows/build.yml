@@ -68,7 +68,6 @@ jobs:
       run:
         shell: bash
     env:
-      SCCACHE_DIR: /home/builder/.cache/sccache
       SCCACHE_IDLE_TIMEOUT: "0"
     steps:
       # 必须先 checkout：build.sh / preflight.sh 都在本仓库里，不 checkout
@@ -191,10 +190,10 @@ jobs:
         id: cache
         uses: actions/cache/restore@v4
         with:
-          path: |
-            /home/builder/.cache/sccache
-            /home/builder/.cargo/registry
-            /home/builder/.cargo/git
+          # 路径必须在仓库工作区内：actions/cache 打包时以 repo 根为 -C，
+          # 写绝对路径（如 /home/builder/.cache/sccache）会导致存/取位置
+          # 不一致，每轮都 miss，等于没有缓存。build.sh 已同步改到这里。
+          path: .sccache
           key: zed-sccache-${{ runner.os }}-v1-${{ github.run_id }}
           restore-keys: |
             zed-sccache-${{ runner.os }}-v1-
@@ -214,18 +213,18 @@ jobs:
           echo "仓库根: $REPO_ROOT"
           [[ -f "$REPO_ROOT/scripts/build.sh" ]] || { echo "::error::找不到 scripts/build.sh"; ls -la; exit 1; }
           WORK="$REPO_ROOT/build-work"
-          mkdir -p "$WORK"
+          mkdir -p "$WORK" "$REPO_ROOT/.sccache"
           cp -a "$REPO_ROOT/scripts" "$WORK/"
           chown -R builder:builder "$WORK" "$REPO_ROOT" 2>/dev/null || true
-          install -d -o builder -g builder /home/builder/.cache/sccache 2>/dev/null || true
-          chown -R builder:builder /home/builder/.cache /home/builder/.cargo 2>/dev/null || true
+          chown -R builder:builder "$REPO_ROOT/.sccache" /home/builder/.cargo 2>/dev/null || true
           set +e
           runuser -u builder -- env \
             HOME=/home/builder \
             PATH="/home/builder/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
             ZED_VERSION="$ZED_VERSION" TARGET_LANG="$TARGET_LANG" \
             WORK="$WORK" ZED_SRC="$REPO_ROOT/zed" \
-            SCCACHE_DIR="$SCCACHE_DIR" CARGO_HOME=/home/builder/.cargo \
+            SCCACHE_DIR="$REPO_ROOT/.sccache" \
+            CARGO_HOME=/home/builder/.cargo \
             FORCE_REBUILD="$FORCE_REBUILD" SCCACHE_CACHE_SIZE="$SCCACHE_CACHE_SIZE" \
             bash "$WORK/scripts/build.sh" 2>&1 | tee /tmp/build.log
           BUILD_EXIT=${PIPESTATUS[0]}
@@ -236,13 +235,12 @@ jobs:
             | tee -a "$GITHUB_OUTPUT" || true
 
       - name: 保存 sccache
+        # always()：构建失败也要存下已完成部分的编译对象，下一轮可命中，
+        # 不必从零重编。cache-hit 恒为 false（key 带 run_id），每轮写回最新状态。
         if: always() && steps.need.outputs.skip != 'true'
         uses: actions/cache/save@v4
         with:
-          path: |
-            /home/builder/.cache/sccache
-            /home/builder/.cargo/registry
-            /home/builder/.cargo/git
+          path: .sccache
           key: zed-sccache-${{ runner.os }}-v1-${{ github.run_id }}
 
       - name: 安装测试
