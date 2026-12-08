@@ -214,7 +214,6 @@ export CARGO_INCREMENTAL=0
 # ---------------------------------------------------------------- 8. 编译
 # 关键：zed 与 cli 是两个独立的 package，`-p cli` 不含 zed crate。
 # 官方 bundle-linux:129-130 就是分两次编：先 -p zed --bin zed，再 -p cli。
-log "编译 zed（release, 官方 profile: opt-level=z + 重点 crate opt-level=3 + thin LTO）"
 cd zed
 # RELEASE_VERSION 会被 option_env! 编进二进制（cli/main.rs 的 --version）。
 # channel 不用环境变量：release_channel/src/lib.rs 是 include_str! 直接读
@@ -223,20 +222,40 @@ cd zed
 export RELEASE_VERSION="$(bash script/get-crate-version zed 2>/dev/null || echo "${ZED_VERSION#v}")"
 log "RELEASE_VERSION=$RELEASE_VERSION, channel=$(cat crates/zed/RELEASE_CHANNEL)"
 
-set +e
-cargo $CARGO_CFG build --release \
-  --package zed --bin zed --jobs "${CARGO_JOBS:-$(nproc)}" 2>&1 | tail -30
-ZED_EXIT=${PIPESTATUS[0]}
-set -e
-[[ "$ZED_EXIT" -eq 0 ]] || die "编译 zed 失败（退出码 $ZED_EXIT）"
+# 编译失败降级重试：并行编译在大工程上偶发 OOM / 内部错误，一次失败
+# 不该让整轮 2 小时白跑。先按 nproc 并行，失败降到 half，再失败降到 1，
+# 最后失败才认定是代码问题。日志分别落盘便于排查。
+build_pkg() {
+  local pkg="$1" bin="${2:-}" jobs="$3" tag="$4" logf="$WORK/cargo-$4.log"
+  local args=(build --release --package "$pkg" --jobs "$jobs")
+  [[ -n "$bin" ]] && args+=(--bin "$bin")
+  # shellcheck disable=SC2086
+  cargo $CARGO_CFG "${args[@]}" >"$logf" 2>&1
+}
+build_with_retry() {
+  local pkg="$1" bin="$2" tag="$3"
+  local njobs="${CARGO_JOBS:-$(nproc)}"
+  for attempt in 1 2 3; do
+    case "$attempt" in
+      1) jobs="$njobs" ;;
+      2) jobs=$(( njobs > 2 ? njobs / 2 : 1 )); log "[$tag] 降级到 -j$jobs 重试" ;;
+      3) jobs=1; log "[$tag] 再降级到 -j1 重试" ;;
+    esac
+    if build_pkg "$pkg" "$bin" "$jobs" "$tag-$attempt"; then
+      tail -5 "$WORK/cargo-$tag-$attempt.log"
+      return 0
+    fi
+    warn "[$tag] 第 $attempt 次失败（-j$jobs），末 20 行："
+    tail -20 "$WORK/cargo-$tag-$attempt.log" >&2 || true
+  done
+  die "[$tag] 三次尝试均失败"
+}
+
+log "编译 zed（官方 profile: codegen-units=1 for zed, thin LTO）"
+build_with_retry zed zed zed
 
 log "编译 cli"
-set +e
-cargo $CARGO_CFG build --release \
-  --package cli --jobs "${CARGO_JOBS:-$(nproc)}" 2>&1 | tail -20
-CLI_EXIT=${PIPESTATUS[0]}
-set -e
-[[ "$CLI_EXIT" -eq 0 ]] || die "编译 cli 失败（退出码 $CLI_EXIT）"
+build_with_retry cli "" cli
 
 [[ -f target/release/zed ]] || die "未产出 target/release/zed"
 [[ -f target/release/cli ]] || die "未产出 target/release/cli"
