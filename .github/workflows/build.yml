@@ -63,7 +63,7 @@ jobs:
             github-cli git sudo jq zstd curl ca-certificates \
             base-devel rust clang cmake llvm lld python \
             gtk3 libxkbcommon wayland libx11 libxcb libegl libglvnd \
-            openssl zlib fontconfig freetype2 alsa-lib \
+            openssl fontconfig freetype2 alsa-lib \
             unzip binutils rsync
           useradd -m builder
           chown -R builder:builder "${GITHUB_WORKSPACE}"

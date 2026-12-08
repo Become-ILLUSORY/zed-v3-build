@@ -259,7 +259,7 @@ INSTALLED_SIZE="$(du -sk "$PKG" | cut -f1)"
   echo "arch = x86_64"
   echo "license = GPL-3.0-or-later"
 } > "$PKG/.PKGINFO"
-for d in gtk3 libxkbcommon wayland libx11 libxcb libegl libglvnd openssl zlib fontconfig freetype2 alsa-lib; do
+for d in gtk3 libxkbcommon wayland libx11 libxcb libegl libglvnd openssl fontconfig freetype2 alsa-lib; do
   echo "depend = $d" >> "$PKG/.PKGINFO"
 done
 
