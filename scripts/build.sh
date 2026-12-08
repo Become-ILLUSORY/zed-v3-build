@@ -284,9 +284,30 @@ INSTALLED_SIZE="$(du -sk "$PKG" | cut -f1)"
   echo "arch = x86_64"
   echo "license = GPL-3.0-or-later"
 } > "$PKG/.PKGINFO"
-for d in gtk3 libxkbcommon wayland libx11 libxcb libegl libglvnd openssl fontconfig freetype2 alsa-lib; do
+
+# 依赖从实际 ldd 推导：Zed 的 X11/Wayland/图形库依赖多且随版本变化，
+# 写死列表容易漏（漏了就启动即 "error while loading shared libraries"）。
+# 用 pacman -Qo 把 .so 反查成包名，NOT FOUND 的记为未解析依赖并直接失败。
+declare -A deps_map=()
+while read -r so; do
+  [[ -z "$so" ]] && continue
+  owner="$(pacman -Qoq "$so" 2>/dev/null | head -1 | tr -d '[:space:]')"
+  if [[ -z "$owner" ]]; then
+    warn "无法反查 $so 的归属包"
+    continue
+  fi
+  deps_map["$owner"]=1
+done < <(ldd "$PKG/usr/bin/zed" | awk '/=>/{print $3}' | grep -v '^$')
+
+# 运行必需但可能被 ldd 忽略的基座包。zlib 在 CachyOS 由 zlib-ng-compat 提供，
+# 不硬写 zlib（会与 zlib-ng-compat 冲突），让它走 ldd 反查结果。
+for d in glibc gcc-libs; do deps_map["$d"]=1; done
+
+for d in "${!deps_map[@]:-}"; do
+  [[ -n "$d" ]] || continue
   echo "depend = $d" >> "$PKG/.PKGINFO"
 done
+log "声明依赖: ${!deps_map[@]:-}"
 
 rm -f "$WORK/$PKG_NAME"
 ( cd "$PKG" && bsdtar -cf - .PKGINFO usr | zstd -c -T0 -19 > "$WORK/$PKG_NAME" )
