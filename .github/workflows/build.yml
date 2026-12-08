@@ -30,10 +30,12 @@ on:
     paths: ['scripts/**', '.github/workflows/build.yml']
 
 concurrency:
-  group: build
-  # 同一时刻只保留一个 build。新触发到来时取消旧的排队/进行中任务——
-  # 否则每次 push 都会排出一个 2 小时的新 build，串行堆积。
-  cancel-in-progress: true
+  # 只有 build 走这组锁。lint 用独立 group（见 jobs.lint.concurrency），
+  # 否则 push 触发的 lint 会把正在跑的 2 小时构建取消掉。
+  # cancel-in-progress=false：进行中的编译不能被杀（缓存与 2 小时白费），
+  # 但排队中的旧 build 会被新 build 顶掉（GitHub 对同 group 排队任务只留最新）。
+  group: build-${{ github.event_name }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
