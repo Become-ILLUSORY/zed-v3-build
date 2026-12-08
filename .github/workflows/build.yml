@@ -1,0 +1,245 @@
+name: Build
+
+on:
+  schedule:
+    # 每天检查一次上游是否发新版（UTC 20:00）
+    - cron: '0 20 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '目标版本（留空取上游最新 stable，如 v1.32.0）'
+        type: string
+        default: ''
+      lang:
+        description: '目标语言'
+        type: choice
+        options: [zh-CN, zh-TW, ja, ko]
+        default: zh-CN
+      force_rebuild:
+        description: '强制重编（忽略产物与缓存指纹）'
+        type: boolean
+        default: false
+      publish:
+        description: '发布到 Releases'
+        type: boolean
+        default: true
+  push:
+    branches: [main]
+    paths: ['scripts/**', '.github/workflows/build.yml']
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: write
+
+env:
+  ZED_REPO: zed-industries/zed
+  I18N_REPO: x6nux-oss/zed-globalization
+  I18N_REF: i18n
+  # sccache 体积压到 5G：更大的缓存恢复阶段解压耗时反超收益，且
+  # ubuntu runner 磁盘装不下「缓存 + target」双份
+  SCCACHE_CACHE_SIZE: 5G
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # 全平台 Zed 编译在 cachyos-v3 容器里约 1.5–2.5h，留足余量
+    timeout-minutes: 350
+    container:
+      image: cachyos/cachyos-v3:latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: 安装基础工具
+        run: |
+          # 镜像 = 构建时快照，仓库已是 openssl4；只用 -Syy 拉到新版 openssl
+          # 会破坏旧 curl/cryptsetup 依赖链，必须 -Syu 整体升级
+          pacman -Syu --noconfirm
+          pacman -S --noconfirm --needed \
+            github-cli git sudo jq zstd curl ca-certificates \
+            base-devel rust clang cmake llvm lld python \
+            gtk3 libxkbcommon wayland libx11 libxcb libegl libglvnd \
+            openssl zlib fontconfig freetype2 alsa-lib \
+            unzip binutils rsync
+          useradd -m builder
+          chown -R builder:builder "${GITHUB_WORKSPACE}"
+
+      - uses: actions/checkout@v4
+
+      - name: 解析版本
+        id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          ver="$INPUT_VERSION"
+          if [[ -z "$ver" ]]; then
+            ver="$(curl -fsSL "https://api.github.com/repos/${ZED_REPO}/releases/latest" | jq -r '.tag_name // empty')"
+          fi
+          [[ -n "$ver" ]] || { echo "::error::无法确定版本"; exit 1; }
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "目标版本: $ver"
+
+      - name: 判断是否需要构建
+        id: need
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ver="${{ steps.ver.outputs.version }}"
+          existing="$(gh release view "v3-${ver}" -R "$GITHUB_REPOSITORY" --json tagName --jq '.tagName' 2>/dev/null || true)"
+          if [[ "${{ inputs.force_rebuild }}" == "true" ]]; then
+            echo "手动强制重建"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          elif [[ -n "$existing" ]]; then
+            echo "Release v3-${ver} 已存在，跳过"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # ---------------- 编译缓存 ----------------
+      # 三层缓存，命中优先级由高到低：
+      #   1. 产物缓存：同指纹直接跳过整轮编译（秒级完成）
+      #   2. sccache：跨版本复用已编译 crate（增量 10–30 分钟）
+      #   3. target 目录：cargo 增量，指纹变化时也能省掉未变 crate
+      - name: 恢复 sccache 与 cargo 缓存
+        if: steps.need.outputs.skip != 'true'
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            /home/builder/.cache/sccache
+            /home/builder/.cargo/registry
+            /home/builder/.cargo/git
+          # 不按版本分 key：sccache 自己按对象内容校验，跨版本复用安全；
+          # 按版本分会每次冷启动，等于没有缓存
+          key: zed-sccache-${{ runner.os }}-v1
+          restore-keys: |
+            zed-sccache-${{ runner.os }}-
+
+      - name: 恢复 target 增量目录
+        if: steps.need.outputs.skip != 'true'
+        id: targetcache
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/zedg-build/zed/target
+          key: zed-target-${{ runner.os }}-${{ steps.ver.outputs.version }}
+          # 未命中当前版本就退到最近的旧版本 target，cargo 会自行判定哪些
+          # 编译单元失效重编，其余直接复用
+          restore-keys: |
+            zed-target-${{ runner.os }}-
+
+      - name: 修复缓存属主（restore 以 root 写入，builder 需可写）
+        if: steps.need.outputs.skip != 'true'
+        run: |
+          install -d -o builder -g builder /home/builder/.cache/sccache 2>/dev/null || true
+          chown -R builder:builder /home/builder/.cache /home/builder/.cargo /tmp/zedg-build 2>/dev/null || true
+
+      - name: 构建
+        if: steps.need.outputs.skip != 'true'
+        id: build
+        env:
+          ZED_VERSION: ${{ steps.ver.outputs.version }}
+          TARGET_LANG: ${{ inputs.lang || 'zh-CN' }}
+          WORK: /tmp/zedg-build
+          SCCACHE_DIR: /home/builder/.cache/sccache
+          CARGO_HOME: /home/builder/.cargo
+          FORCE_REBUILD: ${{ inputs.force_rebuild == true && '1' || '0' }}
+        run: |
+          mkdir -p /tmp/zedg-build
+          chown -R builder:builder /tmp/zedg-build
+          cp -a scripts /tmp/zedg-build/
+          runuser -u builder -- env \
+            HOME=/home/builder \
+            PATH="$PATH" \
+            ZED_VERSION="$ZED_VERSION" \
+            TARGET_LANG="$TARGET_LANG" \
+            WORK="$WORK" \
+            SCCACHE_DIR="$SCCACHE_DIR" \
+            CARGO_HOME="$CARGO_HOME" \
+            FORCE_REBUILD="$FORCE_REBUILD" \
+            SCCACHE_CACHE_SIZE="$SCCACHE_CACHE_SIZE" \
+            bash /tmp/zedg-build/scripts/build.sh 2>&1 | tee /tmp/build.log
+
+          grep -E '^(SKIPPED|VERSION|SHA|PKG|V3_PROBE|NSTR)=' /tmp/zedg-build/build-info.txt \
+            | tee -a "$GITHUB_OUTPUT" || true
+
+      - name: 保存 sccache
+        if: steps.need.outputs.skip != 'true' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            /home/builder/.cache/sccache
+            /home/builder/.cargo/registry
+            /home/builder/.cargo/git
+          key: zed-sccache-${{ runner.os }}-v1
+
+      - name: 保存 target 增量目录
+        if: steps.need.outputs.skip != 'true' && steps.targetcache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/zedg-build/zed/target
+          key: zed-target-${{ runner.os }}-${{ steps.ver.outputs.version }}
+
+      - name: 安装测试
+        if: steps.need.outputs.skip != 'true' && steps.build.outputs.SKIPPED != 'true'
+        run: |
+          pkg="/tmp/zedg-build/${{ steps.build.outputs.PKG }}"
+          [[ -f "$pkg" ]] || { echo "::error::未找到产物"; exit 1; }
+          pacman -U --noconfirm "$pkg"
+          pacman -Q zed
+          # 二进制存在且动态依赖全解析（漏声明 depends 会在此暴露）
+          [[ -x /usr/bin/zed ]] || { echo "::error::/usr/bin/zed 缺失"; exit 1; }
+          missing="$(ldd /usr/bin/zed | grep -i 'not found' || true)"
+          [[ -z "$missing" ]] || { echo "::error::未解析依赖"; echo "$missing"; exit 1; }
+          echo "安装与动态依赖均正常"
+
+      - name: 上传产物
+        if: steps.need.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: zed-${{ steps.ver.outputs.version }}
+          path: /tmp/zedg-build/*.pkg.tar.zst
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: 发布 Release
+        if: steps.need.outputs.skip != 'true' && inputs.publish != false
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config --global --add safe.directory '*'
+          ver="${{ steps.ver.outputs.version }}"
+          pkg="$(basename "$(ls /tmp/zedg-build/*.pkg.tar.zst | head -1)")"
+          [[ -n "$pkg" ]] || { echo "::error::未找到产物"; exit 1; }
+          tag="v3-${ver}"
+          # 同 tag 先删后建（幂等）
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release delete "$tag" -R "$GITHUB_REPOSITORY" --yes --cleanup-tag
+          fi
+          gh release create "$tag" -R "$GITHUB_REPOSITORY" \
+            --title "Zed ${ver} (zh-CN, x86-64-v3)" \
+            --notes "上游 zed-industries/zed @ ${ver}
+          汉化数据来自 x6nux-oss/zed-globalization i18n 分支（不重新翻译）
+          编译：cachyos-v3 容器，RUSTFLAGS=-C target-cpu=x86-64-v3，上游 thin LTO
+          自动更新：已禁用（ZED_UPDATE_EXPLANATION）
+
+          安装：
+          sudo pacman -U $pkg
+
+          v3 探针：${{ steps.build.outputs.V3_PROBE }}（ok = 已生成 AVX/FMA 指令）
+          译文条目：${{ steps.build.outputs.NSTR || '复用缓存产物' }}" \
+            "/tmp/zedg-build/$pkg"
+
+          {
+            echo "## Zed ${ver} (v3) 构建完成"
+            echo ""
+            echo "- 产物：\`$pkg\`"
+            echo "- v3 探针：\`${{ steps.build.outputs.V3_PROBE }}\`"
+            echo "- 译文条目：${{ steps.build.outputs.NSTR }}"
+            echo "- 安装：\`sudo pacman -U <release-asset>\`"
+          } >> "$GITHUB_STEP_SUMMARY"
