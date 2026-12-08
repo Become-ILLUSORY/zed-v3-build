@@ -163,22 +163,9 @@ fi
 # option_env! 在编译期取值，存在即不启动更新轮询，「检查更新」只弹提示。
 export ZED_UPDATE_EXPLANATION="本版本为发行版打包，请通过 pacman 升级。"
 
-# 探针：裸 rustc 不读 RUSTFLAGS（那是 cargo 的约定），显式传参确认 ISA 生效。
-probe="$WORK/.probe"; mkdir -p "$probe"
-cat > "$probe/p.rs" <<'EOF'
-#[no_mangle]
-pub fn dot(a: &[f32], b: &[f32]) -> f32 { a.iter().zip(b).map(|(x, y)| x * y).sum() }
-EOF
-V3_PROBE=skipped
-if rustc --crate-type=lib -O -C target-cpu=x86-64-v3 -o "$probe/p.rlib" "$probe/p.rs" 2>/dev/null; then
-  if objdump -d "$probe/p.rlib" 2>/dev/null | grep -qE 'vfmadd|vmulps|vaddps'; then
-    V3_PROBE=ok; log "探针通过：已生成 AVX/FMA 指令"
-  else
-    V3_PROBE=weak; warn "探针未见 AVX 指令"
-  fi
-else
-  warn "探针编译失败，跳过自检"
-fi
+# v3 的 ISA 自检已由 preflight.sh 完成（那里用更稳妥的探针）。
+# 真正的判据是编译后检查产物二进制里的 AVX 指令，见下方「终极验证」。
+V3_PROBE=preflight
 
 # ---------------------------------------------------------------- 6. 汉化
 log "替换源码字符串"
