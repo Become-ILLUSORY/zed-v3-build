@@ -54,21 +54,46 @@ jobs:
       run:
         shell: bash
     steps:
+      - name: 关闭 pacman sandbox（Docker 内无法隔离网络）
+        run: |
+          # CachyOS 的 pacman 默认启用 alpm sandbox：装包时 hook 试图隔离网络，
+          # 在 Docker 容器里报 "could not isolate the network (Operation not
+          # permitted)" 并让所有 hook 失败。必须先关，且要在任何 pacman -S 之前。
+          grep -q '^#DisableSandbox' /etc/pacman.conf && sed -i 's/^#DisableSandbox/DisableSandbox/' /etc/pacman.conf
+          grep -q '^DisableSandbox$' /etc/pacman.conf || echo 'DisableSandbox' >> /etc/pacman.conf
+          grep -n 'DisableSandbox' /etc/pacman.conf
+
       - name: 安装基础工具
         run: |
           # 镜像 = 构建时快照，仓库已是 openssl4；只用 -Syy 拉到新版 openssl
           # 会破坏旧 curl/cryptsetup 依赖链，必须 -Syu 整体升级
           pacman -Syu --noconfirm
+          # 不装 arch 源的 rust：Zed 的 rust-toolchain.toml 锁 1.100.0 且需要
+          # wasm32-wasip2 / wasm32-unknown-unknown 目标，仓库版滚动 rust 两者都不保证。
+          # 统一走 rustup 装 rust-toolchain.toml 指定的工具链。
           pacman -S --noconfirm --needed \
             github-cli git sudo jq zstd curl ca-certificates \
-            base-devel rust clang cmake llvm lld python \
+            base-devel clang cmake llvm lld python \
             gtk3 libxkbcommon wayland libx11 libxcb libegl libglvnd \
             openssl fontconfig freetype2 alsa-lib \
             unzip binutils rsync
           useradd -m builder
-          chown -R builder:builder "${GITHUB_WORKSPACE}"
 
       - uses: actions/checkout@v4
+
+      - name: 安装 rustup 并按 rust-toolchain.toml 拉工具链
+        run: |
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+          # 以 builder 身份装到 /home/builder/.cargo：rustup 的 shim 与 cargo bin
+          # 都在该前缀下，root 装会留下不可写属主，后续 cargo 写入失败。
+          # rustup 读 rust-toolchain.toml，自动装 1.100.0 与声明的 wasm 目标。
+          runuser -u builder -- env HOME=/home/builder bash -c '
+            set -e
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal
+            cd "$GITHUB_WORKSPACE"
+            /home/builder/.cargo/bin/rustup show
+            /home/builder/.cargo/bin/rustc --version
+          '
 
       - name: 解析版本
         id: ver
@@ -153,9 +178,12 @@ jobs:
           mkdir -p /tmp/zedg-build
           chown -R builder:builder /tmp/zedg-build
           cp -a scripts /tmp/zedg-build/
+          chown -R builder:builder /tmp/zedg-build
+          # rustup 的 shim 在 /home/builder/.cargo/bin，必须显式入 PATH，
+          # 否则 build.sh 里的 rustc/cargo/sccache 全找不到
           runuser -u builder -- env \
             HOME=/home/builder \
-            PATH="$PATH" \
+            PATH="/home/builder/.cargo/bin:$PATH" \
             ZED_VERSION="$ZED_VERSION" \
             TARGET_LANG="$TARGET_LANG" \
             WORK="$WORK" \
@@ -163,8 +191,12 @@ jobs:
             CARGO_HOME="$CARGO_HOME" \
             FORCE_REBUILD="$FORCE_REBUILD" \
             SCCACHE_CACHE_SIZE="$SCCACHE_CACHE_SIZE" \
-            bash /tmp/zedg-build/scripts/build.sh 2>&1 | tee /tmp/build.log
+            bash /tmp/zedg-build/scripts/build.sh > /tmp/build.log 2>&1
+          BUILD_EXIT=$?
+          tail -60 /tmp/build.log
+          [[ "$BUILD_EXIT" -eq 0 ]] || exit "$BUILD_EXIT"
 
+          # build-info.txt 由 build.sh 写，作为后续步骤（安装测试/发布）的入参
           grep -E '^(SKIPPED|VERSION|SHA|PKG|V3_PROBE|NSTR)=' /tmp/zedg-build/build-info.txt \
             | tee -a "$GITHUB_OUTPUT" || true
 
