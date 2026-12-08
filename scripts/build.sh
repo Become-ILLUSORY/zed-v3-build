@@ -252,10 +252,22 @@ build_with_retry() {
 }
 
 log "编译 zed（官方 profile: codegen-units=1 for zed, thin LTO）"
+# 记录基线：Zed 全量 target 体积大，runner 磁盘紧张，磁盘见底会以
+# 难以理解的编译错误或 OOM killer 形式表现。先记下，之后好判断。
+disk_avail() { df -Pm / 2>/dev/null | awk 'NR==2{print $4}'; }
+DISK_BEFORE="$(disk_avail)"
+log "编译前可用磁盘: ${DISK_BEFORE}MB"
 build_with_retry zed zed zed
 
 log "编译 cli"
 build_with_retry cli "" cli
+
+DISK_AFTER="$(disk_avail)"
+DB="${DISK_BEFORE:-0}"; DA="${DISK_AFTER:-0}"
+log "编译后可用磁盘: ${DA}MB（target 占用 $(( DB - DA ))MB）"
+if [[ "$DA" -lt 500 ]]; then
+  warn "磁盘不足 500MB，后续 strip/打包可能失败"
+fi
 
 [[ -f target/release/zed ]] || die "未产出 target/release/zed"
 [[ -f target/release/cli ]] || die "未产出 target/release/cli"
