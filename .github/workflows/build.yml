@@ -47,6 +47,8 @@ env:
   I18N_REF: i18n
   # sccache 体积压到 5G：更大的缓存恢复阶段解压耗时反超收益，且
   # ubuntu runner 磁盘装不下「缓存 + target」双份
+  # 上游实测：sccache 到 10G 时，恢复阶段解压 ~11GB 叠加 release target
+# 后撑爆 runner 磁盘（Linux 被平台回收 exit 143）。5G 是他们跑通的平衡点。
   SCCACHE_CACHE_SIZE: 5G
 
 jobs:
@@ -74,6 +76,12 @@ jobs:
       run:
         shell: bash
     steps:
+      - name: 检查磁盘
+        run: |
+          # Zed 全量 target 体量很大，runner 磁盘有限，先看清基线再动手。
+          # 清理动作放在 install 之后（pacman 缓存才是大头）。
+          df -h / /tmp "$GITHUB_WORKSPACE" 2>/dev/null || df -h /
+
       - name: 关闭 pacman sandbox（Docker 内无法隔离网络）
         run: |
           # CachyOS 的 pacman 默认启用 alpm sandbox：装包时 hook 试图隔离网络，
@@ -109,7 +117,10 @@ jobs:
             xdg-desktop-portal \
             git curl jq ca-certificates sudo python \
             unzip binutils rsync sccache github-cli base-devel
+          # pacman 缓存是磁盘大头（每个包留着原压缩包），装完立即清掉
+          pacman -Scc --noconfirm >/dev/null 2>&1 || true
           useradd -m builder
+          df -h / 2>/dev/null || true
 
       - uses: actions/checkout@v4
 
@@ -212,18 +223,10 @@ jobs:
           restore-keys: |
             zed-sccache-${{ runner.os }}-v1-
 
-      - name: 恢复 target 增量目录
-        if: steps.need.outputs.skip != 'true'
-        id: targetcache
-        uses: actions/cache/restore@v4
-        with:
-          path: /tmp/zedg-build/zed/target
-          # 同上：key 带 run_id 保证每轮都能保存新状态；
-          # restore 先精确匹配当前版本，再退到任意最近版本
-          key: zed-target-${{ runner.os }}-${{ steps.ver.outputs.version }}-${{ github.run_id }}
-          restore-keys: |
-            zed-target-${{ runner.os }}-${{ steps.ver.outputs.version }}-
-            zed-target-${{ runner.os }}-
+      # 不缓存 target 目录：Zed 全量 target 约 15GB，而 ubuntu-latest 只有
+      # 14GB 可用磁盘，光恢复就可能把盘撑满（上游 issue 记录过 Linux 因
+      # 磁盘被平台回收 exit 143）。target 的增量收益交给 sccache 承担——
+      # 它是压缩对象存储，同样跳过未变 crate 的 codegen，体积小得多。
 
       - name: 注入 v3 到 makepkg.conf（C/C++ 依赖用）
         run: |
@@ -284,21 +287,16 @@ jobs:
             | tee -a "$GITHUB_OUTPUT" || true
 
       - name: 保存 sccache
-        if: steps.need.outputs.skip != 'true' && steps.cache.outputs.cache-hit != 'true'
+        # cache-hit 恒为 false（key 带 run_id），所以每轮都会把最新对象写回。
+        # 用 always() 保证即使构建失败也保存已完成部分的编译对象。
+        if: always() && steps.need.outputs.skip != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
             /home/builder/.cache/sccache
             /home/builder/.cargo/registry
             /home/builder/.cargo/git
-          key: zed-sccache-${{ runner.os }}-v1
-
-      - name: 保存 target 增量目录
-        if: steps.need.outputs.skip != 'true' && steps.targetcache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: /tmp/zedg-build/zed/target
-          key: zed-target-${{ runner.os }}-${{ steps.ver.outputs.version }}
+          key: zed-sccache-${{ runner.os }}-v1-${{ github.run_id }}
 
       - name: 安装测试
         if: steps.need.outputs.skip != 'true' && steps.build.outputs.SKIPPED != 'true'
