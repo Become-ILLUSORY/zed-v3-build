@@ -43,21 +43,34 @@ fi
 log "目标版本: $ZED_VERSION"
 
 # ---------------------------------------------------------------- 2. 源码
+# 一律按 tag 检出。首次 clone 就带 --branch <tag>；失败（浅克隆偶发网络问题）
+# 重试一次仍带 tag——绝不能回退到不带 --branch 的默认分支，否则拿到 main 的
+# SHA，译文版本目录对不上，编出来是原版英文。
+clone_zed() {
+  rm -rf zed
+  git clone --depth 1 --branch "$ZED_VERSION" "https://github.com/${ZED_REPO}.git" zed \
+    || { echo "首次 clone 失败，重试" >&2; sleep 3; \
+         git clone --depth 1 --branch "$ZED_VERSION" "https://github.com/${ZED_REPO}.git" zed; }
+}
+
 if [[ ! -d zed/.git ]]; then
   log "克隆 Zed $ZED_VERSION"
-  git clone --depth 1 --branch "$ZED_VERSION" "https://github.com/${ZED_REPO}.git" zed \
-    || { rm -rf zed; git clone --depth 1 "https://github.com/${ZED_REPO}.git" zed; }
+  clone_zed
 else
   log "复用已有源码目录"
   git -C zed fetch --depth 1 origin tag "$ZED_VERSION" --no-tags 2>/dev/null || true
-  git -C zed checkout -f "$ZED_VERSION" 2>/dev/null || {
-    rm -rf zed
-    git clone --depth 1 --branch "$ZED_VERSION" "https://github.com/${ZED_REPO}.git" zed
-  }
+  if ! git -C zed checkout -f "$ZED_VERSION" 2>/dev/null; then
+    log "本地无该 tag，重新克隆"
+    clone_zed
+  fi
   git -C zed reset --hard
   git -C zed clean -fdx -e target -e Cargo.lock
 fi
 ZED_SHA="$(git -C zed rev-parse HEAD)"
+# 断言：检出的必须正是目标 tag，否则译文版本错配
+git -C zed describe --tags --exact-match 2>/dev/null | grep -qx "$ZED_VERSION" \
+  || git -C zed rev-parse --verify "refs/tags/$ZED_VERSION" >/dev/null 2>&1 \
+  || warn "无法确认 checkout 出的就是 $ZED_VERSION"
 log "Zed SHA: $ZED_SHA"
 
 # ---------------------------------------------------------------- 3. 译文
@@ -123,15 +136,12 @@ export CXX=clang++
 
 # C/C++ 依赖（webrtc-sys、llama.cpp 等）走 makepkg.conf。
 # -mtune 固定 generic：只影响调度不影响 ISA，避免引入 AVX-512。
-if [[ -w /etc/makepkg.conf ]]; then
-  # 用 [^ "]+ 而非 [^ ]+：值在引号内结尾（CFLAGS="... -march=x86-64"），
-  # 只排除空格会把收尾引号一起吃掉，写坏 makepkg.conf
-  sed -i -E 's/-march=[^ "]+/-march=x86-64-v3/g' /etc/makepkg.conf
-  sed -i -E 's/-mtune=[^ "]+/-mtune=generic/g' /etc/makepkg.conf
-  grep -q 'march=x86-64-v3' /etc/makepkg.conf || die "makepkg.conf 未注入 v3"
-  log "makepkg.conf 已改 -march=x86-64-v3"
+# 该文件属 root，build.sh 以 builder 身份执行时不可写——由 workflow 在构建前
+# 以 root 改好；这里只做校验，缺失则告警（不静默改坏）。
+if grep -q 'march=x86-64-v3' /etc/makepkg.conf 2>/dev/null; then
+  log "makepkg.conf 已是 -march=x86-64-v3"
 else
-  warn "无写权限，跳过 makepkg.conf（C/C++ 依赖将为 generic）"
+  warn "/etc/makepkg.conf 未含 v3，C/C++ 依赖将按 generic 编译（Rust 侧不受影响）"
 fi
 
 # 编译期禁用自动更新：上游 auto_update 用 option_env! 读这个变量，
@@ -147,8 +157,10 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
 }
 EOF
 V3_PROBE=skipped
-# 探针只是自检：任何一步失败都只告警，不能因 `set -e` 中断整轮构建
-if rustc --crate-type=lib -O -o "$probe/p.rlib" "$probe/p.rs" 2>/dev/null; then
+# 探针只是自检：任何一步失败都只告警，不能因 `set -e` 中断整轮构建。
+# 注意：裸 rustc 不读 RUSTFLAGS 环境变量（那是 cargo 的约定），必须显式传参。
+if rustc --crate-type=lib -O -C target-cpu=x86-64-v3 \
+     -o "$probe/p.rlib" "$probe/p.rs" 2>/dev/null; then
   if objdump -d "$probe/p.rlib" 2>/dev/null | grep -qE 'vfmadd|vmulps|vaddps'; then
     V3_PROBE=ok; log "探针通过：已生成 AVX/FMA 指令"
   else

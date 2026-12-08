@@ -253,14 +253,14 @@ def _resolve_file_path(file_path: str, root: Path) -> Path | None:
     if fp.exists():
         return fp
 
-    # 4) 去掉重复的 source_root 目录名前缀
-    try:
-        rel = p.relative_to(root.name)
-        fp = root / rel
+    # 4) 去掉首段目录前缀：译文 key 形如 "zed/crates/..."，source-root 可能
+    #    就是 zed 目录本身。旧实现用 p.relative_to(root.name)，当 root 是 "."
+    #    时 root.name 为空串，恒定 ValueError，导致替换静默 0 处。
+    parts = p.parts
+    if len(parts) > 1:
+        fp = root.joinpath(*parts[1:])
         if fp.exists():
             return fp
-    except ValueError:
-        pass
 
     log.warning("文件不存在，跳过: %s", file_path)
     return None

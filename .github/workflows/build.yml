@@ -59,8 +59,18 @@ jobs:
           # CachyOS 的 pacman 默认启用 alpm sandbox：装包时 hook 试图隔离网络，
           # 在 Docker 容器里报 "could not isolate the network (Operation not
           # permitted)" 并让所有 hook 失败。必须先关，且要在任何 pacman -S 之前。
-          grep -q '^#DisableSandbox' /etc/pacman.conf && sed -i 's/^#DisableSandbox/DisableSandbox/' /etc/pacman.conf
-          grep -q '^DisableSandbox$' /etc/pacman.conf || echo 'DisableSandbox' >> /etc/pacman.conf
+          # DisableSandbox 是 [options] 段专属全局项，追加到文件末尾会落进
+          # [multilib] 段而被忽略（pacman 只 warning 不报错），故插到第一个
+          # 仓库段之前。
+          if grep -qiE '^[[:space:]]*#?[[:space:]]*DisableSandbox' /etc/pacman.conf; then
+            # 常见情形：已有（可能被注释掉的）DisableSandbox 行，直接启用
+            sed -i -E 's/^[[:space:]]*#?[[:space:]]*DisableSandbox.*/DisableSandbox/' /etc/pacman.conf
+          else
+            # 没有该行：插到 [options] 段头之后（不能插到段前，会变成无名段）
+            sed -i '/^\[options\]$/a DisableSandbox' /etc/pacman.conf
+          fi
+          # 校验：必须出现在 [options] 段内（首个仓库段之前）
+          awk '/^\[/{s=$0} /^DisableSandbox$/{print "占位段:", s}' /etc/pacman.conf
           grep -n 'DisableSandbox' /etc/pacman.conf
 
       - name: 安装基础工具
@@ -184,6 +194,16 @@ jobs:
           # 编译单元失效重编，其余直接复用
           restore-keys: |
             zed-target-${{ runner.os }}-
+
+      - name: 注入 v3 到 makepkg.conf（C/C++ 依赖用）
+        run: |
+          # /etc/makepkg.conf 属 root，build.sh 以 builder 跑改不了，这里先改好。
+          # 用 [^ "]+ 而非 [^ ]+：值在引号内结尾（CFLAGS="... -march=x86-64"），
+          # 只排除空格会把收尾引号一起吃掉，写坏配置。
+          sed -i -E 's/-march=[^ "]+/-march=x86-64-v3/g' /etc/makepkg.conf
+          sed -i -E 's/-mtune=[^ "]+/-mtune=generic/g' /etc/makepkg.conf
+          grep -E '^CFLAGS=' /etc/makepkg.conf
+          grep -q 'march=x86-64-v3' /etc/makepkg.conf || { echo "::error::makepkg.conf 注入 v3 失败"; exit 1; }
 
       - name: 修复缓存属主（restore 以 root 写入，builder 需可写）
         if: steps.need.outputs.skip != 'true'
