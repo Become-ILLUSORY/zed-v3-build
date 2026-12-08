@@ -118,17 +118,22 @@ jobs:
             sccache --version 2>/dev/null || echo "::warning::无 sccache，将无缓存编译"
           fi
 
-      - name: 安装 rustup 并按 rust-toolchain.toml 拉工具链
+      - name: 安装 rustup 与 Zed 需要的工具链
         run: |
           chown -R builder:builder "$GITHUB_WORKSPACE"
           # 以 builder 身份装到 /home/builder/.cargo：rustup 的 shim 与 cargo bin
           # 都在该前缀下，root 装会留下不可写属主，后续 cargo 写入失败。
-          # rustup 读 rust-toolchain.toml，自动装 1.100.0 与声明的 wasm 目标。
+          #
+          # 显式指定版本与目标，不依赖 rust-toolchain.toml：该文件在 zed/ 子目录，
+          # 而此时源码还没 clone，rustup show 在 workspace 根读不到它。
+          # Zed 1.31/1.32 的 rust-toolchain.toml 要求：
+          #   1.100.0 + wasm32-wasip2 / wasm32-unknown-unknown / x86_64-musl
           runuser -u builder -- env HOME=/home/builder bash -c '
             set -e
-            curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal
-            cd "$GITHUB_WORKSPACE"
-            /home/builder/.cargo/bin/rustup show
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain 1.100.0
+            R=/home/builder/.cargo/bin/rustup
+            $R target add --toolchain 1.100.0 wasm32-wasip2 wasm32-unknown-unknown x86_64-unknown-linux-musl
+            $R default 1.100.0
             /home/builder/.cargo/bin/rustc --version
           '
 
