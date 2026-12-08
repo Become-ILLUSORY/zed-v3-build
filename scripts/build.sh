@@ -362,15 +362,17 @@ done
 DEPS=""
 while read -r so; do
   [[ -z "$so" ]] && continue
-  # pacman -Qoq 找不到归属包时返回非零，set -e 下会直接终止脚本，用 || true 兜住
+  # pacman -Qoq 找不到归属包时返回非零，set -e 下会终止脚本，用 || true 兜住
   owner="$(pacman -Qoq "$so" 2>/dev/null | head -1 | tr -d '[:space:]' || true)"
   [[ -n "$owner" ]] || { warn "无法反查 $so 的归属包"; continue; }
   DEPS="${DEPS}${owner}"$'\n'
 done < <(ldd "$PKG/usr/bin/zed" | awk '/=>/{print $3}' | grep -v '^$' || true)
-DEPS="$(printf '%s' "$DEPS" | sort -u | grep -v '^$' || true)"
-for d in glibc gcc-libs; do DEPS="${DEPS}${d}"$'\n'; done
-DEPS="$(printf '%s' "$DEPS" | sort -u | grep -v '^$' || true)"
-for d in glibc gcc-libs; do deps_map["$d"]=1; done
+# 补上基座包，然后统一去重。
+# 必须用 mapfile 读入，不能用 x="$(... | sort -u)"：$(...) 会吃掉末尾换行，
+# 下次拼接就会把两个包名粘成一个（如 readlineglibc），生成的 PKGINFO
+# 依赖名非法，安装时会失败。
+DEPS="${DEPS}glibc"$'\n'"gcc-libs"$'\n'
+mapfile -t DEP_LIST < <(printf '%s' "$DEPS" | sort -u | grep -v '^$' || true)
 
 INSTALLED_SIZE="$(du -sk "$PKG" | cut -f1)"
 {
@@ -385,10 +387,10 @@ INSTALLED_SIZE="$(du -sk "$PKG" | cut -f1)"
   echo "arch = x86_64"
   echo "license = GPL-3.0-or-later"
 } > "$PKG/.PKGINFO"
-printf '%s\n' "$DEPS" | while read -r d; do
+for d in "${DEP_LIST[@]:-}"; do
   [[ -n "$d" ]] && echo "depend = $d" >> "$PKG/.PKGINFO"
 done
-log "声明依赖: $(printf '%s' "$DEPS" | tr '\n' ' ')"
+log "声明依赖: ${DEP_LIST[*]:-}"
 
 rm -f "$WORK/$PKG_NAME"
 ( cd "$PKG" && bsdtar -cf - .PKGINFO usr | zstd -c -T0 -19 > "$WORK/$PKG_NAME" )
