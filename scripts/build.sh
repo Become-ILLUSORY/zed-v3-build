@@ -106,31 +106,53 @@ fi
 # ---------------------------------------------------------------- 5. v3 标志
 # 官方禁止用 RUSTFLAGS 环境变量（script/bundle-linux:59）：它会整体覆盖
 # .cargo/config.toml，丢掉 symbol-mangling-version=v0 与 tokio_unstable。
-# 正确做法是把 v3 追加进 config.toml 里已有的 [target.'cfg(all())'] rustflags。
-# 该段与 [target.'cfg(target_os="linux")'] 会被 cargo 累积合并（官方
-# ci-config.toml 注释明确 "Arrays are merged together"），所以 rpath 等
-# 官方设置的链接 flags 不会丢。
-log "注入 x86-64-v3 到 .cargo/config.toml"
-python3 - "$WORK/zed/.cargo/config.toml" <<'PYEOF'
+# 正确做法是把 v3 追加进 cargo 读到的 [target.'cfg(all())'] rustflags。
+#
+# 同时用官方的 .cargo/bundle-config.toml：它把 zed 主 crate 设为
+# codegen-units=1（Cargo.toml 默认是 16），换来 3–8% 运行时性能，代价是
+# 主 crate 编译更慢。目标是性能，值得。
+log "注入 x86-64-v3 与官方 bundle profile"
+if [[ -f zed/.cargo/bundle-config.toml ]]; then
+  # 官方 bundle-config 的 [target.'cfg(all())'] 段存在则追加，否则补一段
+  python3 - "$WORK/zed/.cargo/bundle-config.toml" <<'PYEOF'
 import re, sys
-path = sys.argv[1]
-src = open(path, encoding="utf-8").read()
-if "target-cpu=x86-64-v3" in src:
-    print("已存在 v3 flag，跳过")
-    sys.exit(0)
-# 定位 [target.'cfg(all())'] 段内的 rustflags 行，在其数组里追加
-pat = re.compile(r"(\[target\.'cfg\(all\(\)\)'\][^\[]*?rustflags\s*=\s*\[)(.*?)(\])", re.S)
-m = pat.search(src)
-if not m:
-    print("未找到目标 rustflags 行，追加独立段", file=sys.stderr)
-    src += "\n[target.'cfg(all())']\nrustflags = [\"-C\", \"target-cpu=x86-64-v3\"]\n"
+p = sys.argv[1]
+s = open(p, encoding="utf-8").read()
+if "target-cpu=x86-64-v3" in s:
+    print("bundle-config 已含 v3"); raise SystemExit
+if "[target.'cfg(all())']" in s:
+    pat = re.compile(r"(\[target\.'cfg\(all\(\)\)'\][^\[]*?rustflags\s*=\s*\[)(.*?)(\])", re.S)
+    m = pat.search(s)
+    if m:
+        s = s[:m.start(2)] + m.group(2).rstrip() + ', "-C", "target-cpu=x86-64-v3"' + s[m.end(2):]
+    else:
+        s += "\n[target.'cfg(all())']\nrustflags = [\"-C\", \"target-cpu=x86-64-v3\"]\n"
 else:
-    body = m.group(2).rstrip()
-    src = src[:m.start(2)] + body + ', "-C", "target-cpu=x86-64-v3"' + src[m.end(2):]
-open(path, "w", encoding="utf-8").write(src)
-print("已注入")
+    s += "\n[target.'cfg(all())']\nrustflags = [\"-C\", \"target-cpu=x86-64-v3\"]\n"
+open(p, "w", encoding="utf-8").write(s)
+print("已注入 bundle-config")
 PYEOF
-grep -A2 "cfg(all())" zed/.cargo/config.toml | head -4
+  CARGO_CFG="--config .cargo/bundle-config.toml"
+  log "使用官方 bundle-config.toml（含 codegen-units=1）"
+else
+  warn "无 bundle-config.toml，回退到 config.toml 注入"
+  python3 - "$WORK/zed/.cargo/config.toml" <<'PYEOF'
+import re, sys
+p = sys.argv[1]
+s = open(p, encoding="utf-8").read()
+if "target-cpu=x86-64-v3" not in s:
+    pat = re.compile(r"(\[target\.'cfg\(all\(\)\)'\][^\[]*?rustflags\s*=\s*\[)(.*?)(\])", re.S)
+    m = pat.search(s)
+    if m:
+        s = s[:m.start(2)] + m.group(2).rstrip() + ', "-C", "target-cpu=x86-64-v3"' + s[m.end(2):]
+    else:
+        s += "\n[target.'cfg(all())']\nrustflags = [\"-C\", \"target-cpu=x86-64-v3\"]\n"
+    open(p, "w", encoding="utf-8").write(s)
+print("已处理 config.toml")
+PYEOF
+  CARGO_CFG=""
+fi
+grep -A2 "cfg(all())" zed/.cargo/bundle-config.toml 2>/dev/null | grep rustflags || true
 
 # C/C++ 依赖走 makepkg.conf，由 workflow 以 root 预先改好，这里只校验。
 if grep -q 'march=x86-64-v3' /etc/makepkg.conf 2>/dev/null; then
@@ -194,12 +216,15 @@ export CARGO_INCREMENTAL=0
 # 官方 bundle-linux:129-130 就是分两次编：先 -p zed --bin zed，再 -p cli。
 log "编译 zed（release, 官方 profile: opt-level=z + 重点 crate opt-level=3 + thin LTO）"
 cd zed
-export RELEASE_CHANNEL="${RELEASE_CHANNEL:-stable}"
+# RELEASE_VERSION 会被 option_env! 编进二进制（cli/main.rs 的 --version）。
+# channel 不用环境变量：release_channel/src/lib.rs 是 include_str! 直接读
+# crates/zed/RELEASE_CHANNEL 文件（clone 的 stable tag 里该文件已是 stable）。
+# 注意别设 ZED_RELEASE_CHANNEL：build.rs 见到它就会设 cfg 让运行期 panic。
 export RELEASE_VERSION="$(bash script/get-crate-version zed 2>/dev/null || echo "${ZED_VERSION#v}")"
-log "RELEASE_VERSION=$RELEASE_VERSION RELEASE_CHANNEL=$RELEASE_CHANNEL"
+log "RELEASE_VERSION=$RELEASE_VERSION, channel=$(cat crates/zed/RELEASE_CHANNEL)"
 
 set +e
-cargo build --release \
+cargo $CARGO_CFG build --release \
   --package zed --bin zed --jobs "${CARGO_JOBS:-$(nproc)}" 2>&1 | tail -30
 ZED_EXIT=${PIPESTATUS[0]}
 set -e
@@ -207,7 +232,7 @@ set -e
 
 log "编译 cli"
 set +e
-cargo build --release \
+cargo $CARGO_CFG build --release \
   --package cli --jobs "${CARGO_JOBS:-$(nproc)}" 2>&1 | tail -20
 CLI_EXIT=${PIPESTATUS[0]}
 set -e
