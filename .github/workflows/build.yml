@@ -61,6 +61,7 @@ jobs:
       - name: 语法检查
         run: |
           bash -n scripts/build.sh
+          bash -n scripts/preflight.sh
           python3 -m py_compile scripts/*.py
           python3 -c "import yaml,sys; yaml.safe_load(open('.github/workflows/build.yml'))"
           echo "语法检查通过"
@@ -165,9 +166,12 @@ jobs:
             set -e
             curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain 1.100.0
             R=/home/builder/.cargo/bin/rustup
-            $R target add --toolchain 1.100.0 wasm32-wasip2 wasm32-unknown-unknown x86_64-unknown-linux-musl
+            # 只装真正需要的目标。x86_64-unknown-linux-musl 用于官方
+            # remote_server（musl 静态），我们不编它，装了纯浪费且可能失败。
+            $R target add --toolchain 1.100.0 wasm32-wasip2 wasm32-unknown-unknown
             $R default 1.100.0
             /home/builder/.cargo/bin/rustc --version
+            /home/builder/.cargo/bin/rustup target list --installed
           '
 
       - name: 解析版本

@@ -191,9 +191,18 @@ REPLACE_EXIT=${PIPESTATUS[0]}
 set -e
 [[ "$REPLACE_EXIT" -eq 0 ]] || die "字符串替换失败（退出码 $REPLACE_EXIT）"
 
-CHANGED="$(cd zed && git status --porcelain | wc -l)"
+CHANGED="$(cd zed && git status --porcelain | wc -l || true)"
 log "被替换的文件数: $CHANGED"
 [[ "$CHANGED" -gt 100 ]] || die "仅改动 $CHANGED 个文件，译文与源码不匹配"
+
+# ---------------------------------------------------------------- 6.5 预检
+# 编译前把所有前提条件验证一遍（几十秒），任何一项不满足立即退出——
+# 绝不让一轮 2 小时的编译因为一个可提前发现的问题白跑。
+log "运行预检"
+export WORK SCRIPT_DIR CARGO_CFG
+if ! bash "$SCRIPT_DIR/preflight.sh"; then
+  die "预检未通过，中止编译（未消耗编译时间）"
+fi
 
 # ---------------------------------------------------------------- 7. 缓存
 if [[ "${SCCACHE_ENABLED:-1}" == "1" ]] && command -v sccache >/dev/null; then
@@ -298,6 +307,18 @@ else
   strip -s "$PKG/usr/bin/zed" "$PKG/usr/lib/zed/zed-editor" 2>/dev/null || true
 fi
 
+# strip 后必须验证二进制仍然有效：objcopy 在某些段布局上会破坏 ELF，
+# 而这时已经编完 2 小时，报错要明确。检查 ELF 头、可执行位、动态依赖。
+for b in "$PKG/usr/bin/zed" "$PKG/usr/lib/zed/zed-editor"; do
+  [[ -f "$b" ]] || die "strip 后 $b 丢失"
+  [[ -x "$b" ]] || die "strip 后 $b 不可执行"
+  # ELF magic = \x7fELF，用 od 读前 4 字节，避免 grep 处理二进制
+  magic="$(od -An -tx1 -N4 "$b" 2>/dev/null | tr -d ' \n')"
+  [[ "$magic" == "7f454c46" ]] || die "strip 后 $b 不是有效 ELF（magic=$magic）"
+  readelf -h "$b" >/dev/null 2>&1 || die "strip 后 $b 的 ELF 头损坏"
+done
+log "strip 后二进制校验通过（ELF 头/可执行位完好）"
+
 # 图标与 desktop：官方用 crates/zed/resources/zed.desktop.in + envsubst
 ICON="$PKG/usr/share/icons/hicolor"
 mkdir -p "$ICON/512x512/apps" "$ICON/1024x1024/apps" "$PKG/usr/share/applications"
@@ -322,7 +343,9 @@ chmod +x "$PKG/usr/share/applications/dev.zed.Zed.desktop"
 
 # .rela.dyn[0] 若为 PLT32，新版 glibc 启动即断言崩溃（上游 issue #60）。只告警。
 for b in "$PKG/usr/bin/zed" "$PKG/usr/lib/zed/zed-editor"; do
-  first="$(readelf -rW "$b" 2>/dev/null | grep -A2 'rela.dyn' | sed -n '3p')"
+  # pipefail 下 grep 无匹配会让整个赋值失败，set -e 直接终止——而这时已经
+  # 编完 2 小时。用 || true 吞掉，保持「只告警」的语义。
+  first="$(readelf -rW "$b" 2>/dev/null | grep -A2 'rela.dyn' | sed -n '3p' || true)"
   echo "rela.dyn[0] $(basename "$b"): ${first:-<无>}"
   grep -q R_X86_64_RELATIVE <<<"$first" || warn "$(basename "$b") .rela.dyn[0] 非 RELATIVE"
 done
@@ -332,10 +355,12 @@ done
 declare -A deps_map=()
 while read -r so; do
   [[ -z "$so" ]] && continue
-  owner="$(pacman -Qoq "$so" 2>/dev/null | head -1 | tr -d '[:space:]')"
+  # pacman -Qoq 在找不到归属包时返回非零，set -e 下会直接终止脚本——
+  # 而此刻已经编完 2 小时，绝不能死在打包阶段。用 || true 兜住。
+  owner="$(pacman -Qoq "$so" 2>/dev/null | head -1 | tr -d '[:space:]' || true)"
   [[ -n "$owner" ]] || { warn "无法反查 $so 的归属包"; continue; }
   deps_map["$owner"]=1
-done < <(ldd "$PKG/usr/bin/zed" | awk '/=>/{print $3}' | grep -v '^$')
+done < <(ldd "$PKG/usr/bin/zed" | awk '/=>/{print $3}' | grep -v '^$' || true)
 for d in glibc gcc-libs; do deps_map["$d"]=1; done
 
 INSTALLED_SIZE="$(du -sk "$PKG" | cut -f1)"
