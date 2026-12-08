@@ -356,15 +356,20 @@ done
 
 # 依赖：官方 bundle 会把 ldd 里一批系统库一起打包，但发行版包应交给 pacman。
 # 这里从实际 ldd 反查归属包，避免写死列表漏项。
-declare -A deps_map=()
+# 用去重后的换行列表，不用关联数组：declare -A + set -u 在空展开时
+# 会报 "invalid variable name"，而且这个错误发生在打包最后一步——
+# 此时已经编完 2 小时，绝不能死在这里。
+DEPS=""
 while read -r so; do
   [[ -z "$so" ]] && continue
-  # pacman -Qoq 在找不到归属包时返回非零，set -e 下会直接终止脚本——
-  # 而此刻已经编完 2 小时，绝不能死在打包阶段。用 || true 兜住。
+  # pacman -Qoq 找不到归属包时返回非零，set -e 下会直接终止脚本，用 || true 兜住
   owner="$(pacman -Qoq "$so" 2>/dev/null | head -1 | tr -d '[:space:]' || true)"
   [[ -n "$owner" ]] || { warn "无法反查 $so 的归属包"; continue; }
-  deps_map["$owner"]=1
+  DEPS="${DEPS}${owner}"$'\n'
 done < <(ldd "$PKG/usr/bin/zed" | awk '/=>/{print $3}' | grep -v '^$' || true)
+DEPS="$(printf '%s' "$DEPS" | sort -u | grep -v '^$' || true)"
+for d in glibc gcc-libs; do DEPS="${DEPS}${d}"$'\n'; done
+DEPS="$(printf '%s' "$DEPS" | sort -u | grep -v '^$' || true)"
 for d in glibc gcc-libs; do deps_map["$d"]=1; done
 
 INSTALLED_SIZE="$(du -sk "$PKG" | cut -f1)"
@@ -380,11 +385,10 @@ INSTALLED_SIZE="$(du -sk "$PKG" | cut -f1)"
   echo "arch = x86_64"
   echo "license = GPL-3.0-or-later"
 } > "$PKG/.PKGINFO"
-for d in "${!deps_map[@]:-}"; do
-  [[ -n "$d" ]] || continue
-  echo "depend = $d" >> "$PKG/.PKGINFO"
+printf '%s\n' "$DEPS" | while read -r d; do
+  [[ -n "$d" ]] && echo "depend = $d" >> "$PKG/.PKGINFO"
 done
-log "声明依赖: ${!deps_map[@]:-}"
+log "声明依赖: $(printf '%s' "$DEPS" | tr '\n' ' ')"
 
 rm -f "$WORK/$PKG_NAME"
 ( cd "$PKG" && bsdtar -cf - .PKGINFO usr | zstd -c -T0 -19 > "$WORK/$PKG_NAME" )

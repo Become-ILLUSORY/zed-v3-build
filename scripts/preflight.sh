@@ -117,7 +117,7 @@ if [[ -d "$ZED_DIR" ]]; then
   # 3c：用裸 rustc 验证 v3 能被接受（不依赖 cargo）。
   # 只用最朴素的函数，不加 #[no_mangle]（edition 2024 下该属性写法有变化，
   # 会让探针因语法而非 ISA 失败，误判成「工具链不支持该 CPU」）。
-  probe_src="$WORK/.preflight-probe.rs"
+  probe_src="$WORK/preflight_probe.rs"
   cat > "$probe_src" <<'EOF'
 pub fn sum_sq(a: &[f32; 8]) -> f32 {
     let mut s = 0.0f32;
@@ -126,11 +126,11 @@ pub fn sum_sq(a: &[f32; 8]) -> f32 {
     s
 }
 EOF
-  probe_err="$WORK/.preflight-probe.err"
+  probe_err="$WORK/preflight_probe.err"
   if rustc --crate-type=lib -O -C target-cpu=x86-64-v3 \
-       -o "$WORK/.preflight-probe.rlib" "$probe_src" 2>"$probe_err"; then
+       -o "$WORK/preflight_probe.rlib" "$probe_src" 2>"$probe_err"; then
     echo "  ✓ rustc 接受 -C target-cpu=x86-64-v3"
-    if objdump -d "$WORK/.preflight-probe.rlib" 2>/dev/null | grep -qE 'vfmadd|vmulps|vaddps|vmovups'; then
+    if objdump -d "$WORK/preflight_probe.rlib" 2>/dev/null | grep -qE 'vfmadd|vmulps|vaddps|vmovups'; then
       echo "  ✓ 并生成 AVX 指令"
     else
       echo "  ! 未见 AVX 指令（不阻断，可能未触发向量化）"
@@ -142,7 +142,7 @@ EOF
     echo "  ! 探针编译失败（不阻断，最终会验证产物）：" >&2
     head -3 "$probe_err" >&2 || true
   fi
-  rm -f "$WORK/.preflight-probe.rs" "$WORK/.preflight-probe.rlib" "$probe_err" 2>/dev/null || true
+  rm -f "$WORK/preflight_probe.rs" "$WORK/preflight_probe.rlib" "$probe_err" 2>/dev/null || true
   popd >/dev/null || exit 1
 else
   echo "  ✗ 源码目录 $ZED_DIR 不存在" >&2
