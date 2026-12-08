@@ -120,7 +120,8 @@ jobs:
 
       - name: 安装 Rust
         run: |
-          chown -R builder:builder "$GITHUB_WORKSPACE"
+          # 容器内路径以 pwd 为准（$GITHUB_WORKSPACE 可能被展开成宿主路径）
+          chown -R builder:builder "$(pwd)"
           runuser -u builder -- env HOME=/home/builder bash -c '
             set -e
             curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal
@@ -156,10 +157,11 @@ jobs:
           [[ -n "$ver" ]] || { echo "::error::无法确定版本"; exit 1; }
           echo "version=$ver" >> "$GITHUB_OUTPUT"
           echo "目标版本: $ver"
-          chown -R builder:builder "$GITHUB_WORKSPACE"
+          ROOT="$(pwd)"
+          chown -R builder:builder "$ROOT"
           runuser -u builder -- env HOME=/home/builder bash -c "
             set -e
-            cd '$GITHUB_WORKSPACE'
+            cd '$ROOT'
             git clone 'https://github.com/${ZED_REPO}.git' zed
             cd zed && git checkout '$ver' && echo Checked out '$ver'
           "
@@ -198,11 +200,18 @@ jobs:
         env:
           ZED_VERSION: ${{ steps.ver.outputs.version }}
           TARGET_LANG: ${{ inputs.lang || 'zh-CN' }}
-          WORK: ${{ github.workspace }}/build-work
           FORCE_REBUILD: ${{ inputs.force_rebuild == true && '1' || '0' }}
         run: |
-          mkdir -p "$WORK"; chown -R builder:builder "$WORK"
-          cp -a scripts "$WORK"/ ; chown -R builder:builder "$WORK"
+          # 容器 job 里 workspace 是 /__w/<repo>/<repo>，而 $GITHUB_WORKSPACE
+          # 在 env 上下文可能被展开成宿主路径 /home/runner/work/...，容器内
+          # 不存在。以 pwd 为准（容器 workdir 已是仓库根）。
+          REPO_ROOT="$(pwd)"
+          echo "仓库根: $REPO_ROOT"
+          [[ -f "$REPO_ROOT/scripts/build.sh" ]] || { echo "::error::找不到 scripts/build.sh"; ls -la; exit 1; }
+          WORK="$REPO_ROOT/build-work"
+          mkdir -p "$WORK"
+          cp -a "$REPO_ROOT/scripts" "$WORK/"
+          chown -R builder:builder "$WORK" "$REPO_ROOT" 2>/dev/null || true
           install -d -o builder -g builder /home/builder/.cache/sccache 2>/dev/null || true
           chown -R builder:builder /home/builder/.cache /home/builder/.cargo 2>/dev/null || true
           set +e
@@ -210,9 +219,9 @@ jobs:
             HOME=/home/builder \
             PATH="/home/builder/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
             ZED_VERSION="$ZED_VERSION" TARGET_LANG="$TARGET_LANG" \
-            WORK="$WORK" SCCACHE_DIR="$SCCACHE_DIR" \
-            CARGO_HOME=/home/builder/.cargo FORCE_REBUILD="$FORCE_REBUILD" \
-            SCCACHE_CACHE_SIZE="$SCCACHE_CACHE_SIZE" \
+            WORK="$WORK" ZED_SRC="$REPO_ROOT/zed" \
+            SCCACHE_DIR="$SCCACHE_DIR" CARGO_HOME=/home/builder/.cargo \
+            FORCE_REBUILD="$FORCE_REBUILD" SCCACHE_CACHE_SIZE="$SCCACHE_CACHE_SIZE" \
             bash "$WORK/scripts/build.sh" 2>&1 | tee /tmp/build.log
           BUILD_EXIT=${PIPESTATUS[0]}
           set -e
@@ -234,7 +243,7 @@ jobs:
       - name: 安装测试
         if: steps.need.outputs.skip != 'true' && steps.build.outputs.SKIPPED != 'true'
         run: |
-          pkg="$GITHUB_WORKSPACE/build-work/${{ steps.build.outputs.PKG }}"
+          pkg="$PWD/build-work/${{ steps.build.outputs.PKG }}"
           [[ -f "$pkg" ]] || { echo "::error::未找到产物"; exit 1; }
           pacman -U --noconfirm "$pkg"
           pacman -Q zed
@@ -248,7 +257,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: zed-${{ steps.ver.outputs.version }}
-          path: ${{ github.workspace }}/build-work/*.pkg.tar.zst
+          path: build-work/*.pkg.tar.zst
           if-no-files-found: error
           retention-days: 7
 
@@ -259,7 +268,7 @@ jobs:
         run: |
           git config --global --add safe.directory '*'
           ver="${{ steps.ver.outputs.version }}"
-          pkg="$(basename "$(ls "$GITHUB_WORKSPACE"/build-work/*.pkg.tar.zst | head -1)")"
+          pkg="$(basename "$(ls "$PWD"/build-work/*.pkg.tar.zst | head -1)")"
           [[ -n "$pkg" ]] || { echo "::error::未找到产物"; exit 1; }
           tag="v3-${ver}"
           if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
@@ -279,7 +288,7 @@ jobs:
           v3 探针：${{ steps.build.outputs.V3_PROBE }}
           AVX 指令数：${{ steps.build.outputs.AVX_HITS }}
           译文条目：${{ steps.build.outputs.NSTR }}" \
-            "$GITHUB_WORKSPACE/build-work/$pkg"
+            "$PWD/build-work/$pkg"
 
           {
             echo "## Zed ${ver} (v3) 构建完成"
