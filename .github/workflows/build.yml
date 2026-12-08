@@ -76,10 +76,37 @@ jobs:
             base-devel clang cmake llvm lld python \
             gtk3 libxkbcommon wayland libx11 libxcb libegl libglvnd \
             openssl fontconfig freetype2 alsa-lib \
-            unzip binutils rsync
+            unzip binutils rsync sccache
           useradd -m builder
 
       - uses: actions/checkout@v4
+
+      - name: 安装高版本 sccache
+        run: |
+          # CachyOS 源里的 sccache 是 0.19.0，而 0.17–0.19 会先展开 cargo 的
+          # @file 再自行 spawn，废掉长命令行兜底（mozilla/sccache#2787，
+          # v0.20.0 才修，见 #3026）。Zed 的 rustc 命令行极长，Linux 同样会触发。
+          # 故改用 GitHub Releases 的 0.20.1 覆盖，失败才回退系统版。
+          tag="v0.20.1"
+          url="https://github.com/mozilla/sccache/releases/download/$tag/sccache-$tag-x86_64-unknown-linux-musl.tar.gz"
+          ok=0
+          for i in 1 2 3; do
+            if curl -fsSL --retry 2 --retry-delay 3 "$url" -o /tmp/sccache.tar.gz; then
+              if tar -xzf /tmp/sccache.tar.gz -C /tmp 2>/dev/null; then
+                bin="$(find /tmp -maxdepth 2 -name sccache -type f 2>/dev/null | head -1)"
+                if [[ -n "$bin" ]]; then
+                  install -m755 "$bin" /usr/bin/sccache && ok=1 && break
+                fi
+              fi
+            fi
+            echo "下载 sccache $tag 尝试 $i/3 失败，重试"
+          done
+          if [[ "$ok" == "1" ]]; then
+            sccache --version
+          else
+            echo "::warning::sccache $tag 获取失败，回退系统版（可能 0.19，缓存收益打折）"
+            sccache --version 2>/dev/null || echo "::warning::无 sccache，将无缓存编译"
+          fi
 
       - name: 安装 rustup 并按 rust-toolchain.toml 拉工具链
         run: |
@@ -181,6 +208,9 @@ jobs:
           chown -R builder:builder /tmp/zedg-build
           # rustup 的 shim 在 /home/builder/.cargo/bin，必须显式入 PATH，
           # 否则 build.sh 里的 rustc/cargo/sccache 全找不到
+          # 默认 shell 带 -e：build.sh 非零退出会立刻终止本步骤，后面的退出码
+          # 捕获与日志回显都执行不到。先 set +e 关闭，手动判退出码。
+          set +e
           runuser -u builder -- env \
             HOME=/home/builder \
             PATH="/home/builder/.cargo/bin:$PATH" \
@@ -193,7 +223,10 @@ jobs:
             SCCACHE_CACHE_SIZE="$SCCACHE_CACHE_SIZE" \
             bash /tmp/zedg-build/scripts/build.sh > /tmp/build.log 2>&1
           BUILD_EXIT=$?
-          tail -60 /tmp/build.log
+          set -e
+          echo "=== build.sh 退出码: $BUILD_EXIT ==="
+          echo "=== build.sh 输出（末 80 行）==="
+          tail -80 /tmp/build.log 2>/dev/null || echo "build.log 不存在"
           [[ "$BUILD_EXIT" -eq 0 ]] || exit "$BUILD_EXIT"
 
           # build-info.txt 由 build.sh 写，作为后续步骤（安装测试/发布）的入参
