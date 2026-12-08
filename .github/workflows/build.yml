@@ -71,8 +71,13 @@ jobs:
       SCCACHE_DIR: /home/builder/.cache/sccache
       SCCACHE_IDLE_TIMEOUT: "0"
     steps:
+      # 必须先 checkout：build.sh / preflight.sh 都在本仓库里，不 checkout
+      # 容器工作目录里就只有后面 clone 的 zed/。之前漏了这步导致
+      # "找不到 scripts/build.sh"。
+      - uses: actions/checkout@v4
+
       - name: 检查磁盘
-        run: df -h / /tmp "$GITHUB_WORKSPACE" 2>/dev/null || df -h /
+        run: df -h / /tmp 2>/dev/null || df -h /
 
       - name: 关闭 pacman sandbox（Docker 内无法隔离网络）
         run: |
