@@ -229,8 +229,12 @@ build_pkg() {
   local pkg="$1" bin="${2:-}" jobs="$3" tag="$4" logf="$WORK/cargo-$4.log"
   local args=(build --release --package "$pkg" --jobs "$jobs")
   [[ -n "$bin" ]] && args+=(--bin "$bin")
+  # 同时写文件并输出到 stdout：GitHub 网页端能实时看到 Compiling 行，
+# 不会像只写文件那样显得「半天没反应」。tee 默认全缓冲，用 stdbuf
+# 强制行缓冲（GNU coreutils，CachyOS 自带），否则网页仍要很久才刷。
   # shellcheck disable=SC2086
-  cargo $CARGO_CFG "${args[@]}" >"$logf" 2>&1
+  cargo $CARGO_CFG "${args[@]}" 2>&1 | stdbuf -oL -eL tee "$logf"
+  return "${PIPESTATUS[0]}"
 }
 build_with_retry() {
   local pkg="$1" bin="$2" tag="$3"
