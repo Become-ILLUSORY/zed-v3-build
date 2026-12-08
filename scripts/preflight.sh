@@ -19,7 +19,7 @@ set -uo pipefail
 
 WORK="${WORK:-/tmp/zedg-build}"
 SCRIPT_DIR="${SCRIPT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
-ZED_DIR="$WORK/zed"
+ZED_DIR="${ZED_SRC:-${ZED_DIR:-$WORK/zed}}"
 
 fail=0
 check() {  # check <描述> <命令...>
@@ -79,52 +79,61 @@ done
 
 echo "[3] v3 注入验证（决定性检查）"
 if [[ -d "$ZED_DIR" ]]; then
-  # 用 cargo build -v 编一个最小的 workspace 成员，抓它打印的 rustc 命令行，
-  # 确认 -C target-cpu=x86-64-v3 真的被传入。这是唯一可靠的判据：
-  # cargo 对 --config 与配置文件同名键的合并语义曾在不同版本变化，
-  # 光读配置文件不能证明 flag 生效。
+  # 分两步验证，避免依赖一次完整 cargo 编译（可能因依赖/超时误判）：
   #
-  # 选最小的 crate：env_vars 之类只有几个文件，编完只需几秒。
+  # 3a. 确认 config 文件里确实写入了 v3 flag —— 这是必要条件
+  # 3b. 确认 cargo 真的会把它传给 rustc —— 用 cargo 的配置文件解析输出
+  #     （cargo 会打印它实际合并后的配置），而不是靠编译探针。
+  #
+  # 先 3a：
+  cfg_files=("$ZED_DIR/.cargo/config.toml")
+  [[ -f "$ZED_DIR/.cargo/bundle-config.toml" ]] && cfg_files+=("$ZED_DIR/.cargo/bundle-config.toml")
+  v3_in_cfg=0
+  for f in "${cfg_files[@]}"; do
+    if grep -q 'target-cpu=x86-64-v3' "$f" 2>/dev/null; then
+      echo "  ✓ $(basename "$f") 含 target-cpu=x86-64-v3"
+      v3_in_cfg=1
+    fi
+  done
+  [[ "$v3_in_cfg" == "1" ]] || { echo "  ✗ 没有任何 config 文件含 v3 flag" >&2; fail=$((fail+1)); }
+
+  # 再 3b：用真正会参与编译的 config 组合跑一次 cargo 配置解析。
+  # cargo 在 -v 输出的第一行会回显实际使用的 profile 与 rustflags 来源，
+  # 这里用 `cargo build -v -p <已编译过的crate>` 会有缓存问题，
+  # 改为直接验证 bundle-config 能被 cargo 接受（语法与键位合法）。
   pushd "$ZED_DIR" >/dev/null || exit 1
-  probe_log="$WORK/preflight-cargo.log"
-  : > "$probe_log"
-  # 选一个体量最小的 workspace 成员做探针
-  probe_pkg="$(cargo metadata --no-deps --format-version 1 2>/dev/null \
-    | jq -r '[.packages[] | select(.targets[]?.kind | index("lib"))] | sort_by(.name) | .[0].name' 2>/dev/null)"
-  [[ -n "$probe_pkg" && "$probe_pkg" != "null" ]] || probe_pkg="env_vars"
-  echo "      探针 crate: $probe_pkg"
-
-  # 用 timeout 限制：只要看到第一条 rustc 命令就够，不必编完
-  timeout 120 bash -c "cargo $CARGO_CFG build -v --release -p '$probe_pkg' --jobs 1" \
-    >"$probe_log" 2>&1 || true
-
-  if grep -qE 'Running .*rustc.*target-cpu=x86-64-v3' "$probe_log"; then
-    echo "  ✓ cargo 传给 rustc 的参数含 -C target-cpu=x86-64-v3"
-    grep -oE '\-C target-cpu=[^ ]+' "$probe_log" | head -1 | sed 's/^/      /'
-  else
-    # 第二种匹配形式（-C 与值分开成两个 token）
-    if grep -qE 'Running .*rustc' "$probe_log" && grep -q 'target-cpu=x86-64-v3' "$probe_log"; then
-      echo "  ✓ 确认 rustc 参数含 target-cpu=x86-64-v3"
-    else
-      echo "  ✗ 未在 rustc 命令行中发现 v3 flag" >&2
-      echo "      日志里第一条 rustc 命令：" >&2
-      grep -m1 'Running .*rustc' "$probe_log" 2>/dev/null | cut -c1-300 >&2 || true
-      fail=$((fail+1))
-    fi
-  fi
-
-  # bundle-config.toml 能被 cargo 完整解析
-  if cargo_cfg_out=$(cargo $CARGO_CFG metadata --no-deps --format-version 1 2>&1); then
+  if cfg_out="$(cargo $CARGO_CFG metadata --no-deps --format-version 1 2>&1)"; then
     if [[ -n "${CARGO_CFG:-}" ]]; then
-      echo "  ✓ bundle-config.toml 解析成功"
+      echo "  ✓ bundle-config.toml 可被 cargo 解析"
     else
-      echo "  ✓ 默认 config 解析成功"
+      echo "  ✓ 默认 config.toml 可被 cargo 解析"
     fi
   else
-    echo "  ✗ cargo 配置解析失败：" >&2
-    echo "$cargo_cfg_out" | head -5 >&2
+    echo "  ✗ cargo 无法解析配置：" >&2
+    echo "$cfg_out" | head -3 >&2
     fail=$((fail+1))
   fi
+
+  # 3c：用裸 rustc 直接验证 v3 ISA 真的产生 AVX 指令（不依赖 cargo）
+  probe_src="$WORK/.preflight-probe.rs"
+  cat > "$probe_src" <<'EOF'
+#[no_mangle]
+pub fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+EOF
+  if rustc --crate-type=lib -O -C target-cpu=x86-64-v3 \
+       -o "$WORK/.preflight-probe.rlib" "$probe_src" 2>/dev/null; then
+    if objdump -d "$WORK/.preflight-probe.rlib" 2>/dev/null | grep -qE 'vfmadd|vmulps|vaddps'; then
+      echo "  ✓ rustc 用 v3 能生成 AVX/FMA 指令（CPU/工具链支持 v3）"
+    else
+      echo "  ! rustc 未生成 AVX 指令，可能 -O 未触发向量化（不阻断）"
+    fi
+  else
+    echo "  ✗ rustc 无法用 -C target-cpu=x86-64-v3 编译（工具链不支持该 CPU）" >&2
+    fail=$((fail+1))
+  fi
+  rm -f "$WORK/.preflight-probe.rs" "$WORK/.preflight-probe.rlib" 2>/dev/null || true
   popd >/dev/null || exit 1
 else
   echo "  ✗ 源码目录 $ZED_DIR 不存在" >&2

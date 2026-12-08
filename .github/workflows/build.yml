@@ -2,7 +2,6 @@ name: Build
 
 on:
   schedule:
-    # 每天检查一次上游是否发新版（UTC 20:00）
     - cron: '0 20 * * *'
   workflow_dispatch:
     inputs:
@@ -16,7 +15,7 @@ on:
         options: [zh-CN, zh-TW, ja, ko]
         default: zh-CN
       force_rebuild:
-        description: '强制重编（忽略产物与缓存指纹）'
+        description: '强制重编（忽略产物缓存）'
         type: boolean
         default: false
       publish:
@@ -25,15 +24,9 @@ on:
         default: true
   push:
     branches: [main]
-    # push 只做校验，不跑完整构建：一次全量编译 2 小时，改个注释不该占掉
-    # 一次构建额度，还会把真正的发版构建堵在队列里。
     paths: ['scripts/**', '.github/workflows/build.yml']
 
 concurrency:
-  # 只有 build 走这组锁。lint 用独立 group（见 jobs.lint.concurrency），
-  # 否则 push 触发的 lint 会把正在跑的 2 小时构建取消掉。
-  # cancel-in-progress=false：进行中的编译不能被杀（缓存与 2 小时白费），
-  # 但排队中的旧 build 会被新 build 顶掉（GitHub 对同 group 排队任务只留最新）。
   group: build-${{ github.event_name }}
   cancel-in-progress: false
 
@@ -45,14 +38,11 @@ env:
   ZED_REPO: zed-industries/zed
   I18N_REPO: x6nux-oss/zed-globalization
   I18N_REF: i18n
-  # sccache 体积压到 5G：更大的缓存恢复阶段解压耗时反超收益，且
-  # ubuntu runner 磁盘装不下「缓存 + target」双份
-  # 上游实测：sccache 到 10G 时，恢复阶段解压 ~11GB 叠加 release target
-# 后撑爆 runner 磁盘（Linux 被平台回收 exit 143）。5G 是他们跑通的平衡点。
+  # 上游实测：sccache 10G 时恢复解压 ~11GB 叠加 target 撑爆 runner 磁盘
+  # （Linux 被平台回收 exit 143）。5G 是跑通的平衡点。
   SCCACHE_CACHE_SIZE: 5G
 
 jobs:
-  # 改脚本时先跑这个，几秒出结果，不启动 2 小时的编译
   lint:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
@@ -69,112 +59,91 @@ jobs:
   build:
     if: github.event_name != 'push'
     runs-on: ubuntu-latest
-    # 全平台 Zed 编译在 cachyos-v3 容器里约 1.5–2.5h，留足余量
     timeout-minutes: 350
     container:
+      # 用 CachyOS v3 容器：连系统库（glibc/gtk3/openssl）都是 v3 编译的，
+      # 配合我们自己的 -C target-cpu=x86-64-v3，两层 v3 都拿到。
       image: cachyos/cachyos-v3:latest
     defaults:
       run:
         shell: bash
+    env:
+      SCCACHE_DIR: /home/builder/.cache/sccache
+      SCCACHE_IDLE_TIMEOUT: "0"
     steps:
       - name: 检查磁盘
-        run: |
-          # Zed 全量 target 体量很大，runner 磁盘有限，先看清基线再动手。
-          # 清理动作放在 install 之后（pacman 缓存才是大头）。
-          df -h / /tmp "$GITHUB_WORKSPACE" 2>/dev/null || df -h /
+        run: df -h / /tmp "$GITHUB_WORKSPACE" 2>/dev/null || df -h /
 
       - name: 关闭 pacman sandbox（Docker 内无法隔离网络）
         run: |
-          # CachyOS 的 pacman 默认启用 alpm sandbox：装包时 hook 试图隔离网络，
-          # 在 Docker 容器里报 "could not isolate the network (Operation not
-          # permitted)" 并让所有 hook 失败。必须先关，且要在任何 pacman -S 之前。
-          # DisableSandbox 是 [options] 段专属全局项，追加到文件末尾会落进
-          # [multilib] 段而被忽略（pacman 只 warning 不报错），故插到第一个
-          # 仓库段之前。
+          # CachyOS 的 pacman 默认启用 alpm sandbox，装包时 hook 试图隔离
+          # 网络，在容器里报 "could not isolate the network" 让所有 hook 失败。
+          # DisableSandbox 必须在 [options] 段内，追加到末尾会落进仓库段被忽略。
           if grep -qiE '^[[:space:]]*#?[[:space:]]*DisableSandbox' /etc/pacman.conf; then
-            # 常见情形：已有（可能被注释掉的）DisableSandbox 行，直接启用
             sed -i -E 's/^[[:space:]]*#?[[:space:]]*DisableSandbox.*/DisableSandbox/' /etc/pacman.conf
           else
-            # 没有该行：插到 [options] 段头之后（不能插到段前，会变成无名段）
             sed -i '/^\[options\]$/a DisableSandbox' /etc/pacman.conf
           fi
-          # 校验：必须出现在 [options] 段内（首个仓库段之前）
           awk '/^\[/{s=$0} /^DisableSandbox$/{print "占位段:", s}' /etc/pacman.conf
-          grep -n 'DisableSandbox' /etc/pacman.conf
 
-      - name: 安装基础工具
+      - name: 安装依赖
         run: |
-          # 镜像 = 构建时快照，仓库已是 openssl4；只用 -Syy 拉到新版 openssl
-          # 会破坏旧 curl/cryptsetup 依赖链，必须 -Syu 整体升级
           pacman -Syu --noconfirm
-          # 构建依赖照官方 script/linux 的 Arch 分支（权威列表），另加
-          # rustup 流程所需与打包工具。不装 arch 源的 rust：
-          # Zed 的 rust-toolchain.toml 锁 1.100.0 且需要 wasm32 目标，
-          # 仓库版滚动 rust 不保证版本，统一走 rustup。
+          # 依赖清单 = 上游 zed-globalization 的 apt 列表 + 官方 script/linux
+          # 的 Arch 分支，逐项映射到 Arch 包名。gtk3/libxkbfile/xcb-util-*
+          # 是之前漏掉的，缺了会直接编不过。
           pacman -S --noconfirm --needed \
-            gcc clang lld llvm musl cmake pkgconf \
+            base-devel pkgconf python jq git curl ca-certificates sudo \
+            gcc clang lld llvm cmake musl \
             alsa-lib fontconfig glib2 libva wayland libgit2 \
-            libxcb libxkbcommon-x11 openssl zstd sqlite pipewire \
-            xdg-desktop-portal \
-            git curl jq ca-certificates sudo python \
-            unzip binutils rsync sccache github-cli base-devel
-          # pacman 缓存是磁盘大头（每个包留着原压缩包），装完立即清掉
+            libx11 libxcb xcb-util xcb-util-wm xcb-util-keysyms \
+            xcb-util-renderutil xcb-util-cursor libxkbcommon libxkbcommon-x11 \
+            libxkbfile gtk3 mesa libglvnd \
+            openssl zstd sqlite pipewire xdg-desktop-portal \
+            systemd-libs libgcc \
+            unzip binutils rsync sccache github-cli rpm-tools patchelf \
+            llvm-libs
+          # C/C++ 依赖（webrtc-sys / llama.cpp）走 v3。makepkg.conf 属 root，
+          # 这里改好；build.sh 里只校验不重复改。
+          sed -i -E 's/-march=[^ "]+/-march=x86-64-v3/g' /etc/makepkg.conf
+          sed -i -E 's/-mtune=[^ "]+/-mtune=generic/g' /etc/makepkg.conf
+          grep -q 'march=x86-64-v3' /etc/makepkg.conf || { echo "::error::makepkg.conf 注入 v3 失败"; exit 1; }
+          echo "CFLAGS=-O2 -march=x86-64-v3 -mtune=generic" >> "$GITHUB_ENV"
+          echo "CXXFLAGS=-O2 -march=x86-64-v3 -mtune=generic" >> "$GITHUB_ENV"
+          echo "CC=clang" >> "$GITHUB_ENV"
+          echo "CXX=clang++" >> "$GITHUB_ENV"
+          # 不设 RUSTFLAGS：官方 script/bundle-linux:59 禁止，会覆盖
+          # .cargo/config.toml 丢掉 symbol-mangling-version=v0 与 tokio_unstable。
           pacman -Scc --noconfirm >/dev/null 2>&1 || true
           useradd -m builder
           df -h / 2>/dev/null || true
 
-      - uses: actions/checkout@v4
-
-      - name: 安装高版本 sccache
+      - name: 安装 Rust
         run: |
-          # CachyOS 源里的 sccache 是 0.19.0，而 0.17–0.19 会先展开 cargo 的
-          # @file 再自行 spawn，废掉长命令行兜底（mozilla/sccache#2787，
-          # v0.20.0 才修，见 #3026）。Zed 的 rustc 命令行极长，Linux 同样会触发。
-          # 故改用 GitHub Releases 的 0.20.1 覆盖，失败才回退系统版。
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+          runuser -u builder -- env HOME=/home/builder bash -c '
+            set -e
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal
+            /home/builder/.cargo/bin/rustup default 1.100.0
+            /home/builder/.cargo/bin/rustup target add wasm32-wasip2 wasm32-unknown-unknown --toolchain 1.100.0
+            /home/builder/.cargo/bin/rustc --version
+          '
+
+      - name: 找回 sccache（CachyOS 源版 0.19 有 @argfile bug，换 0.20.1）
+        run: |
           tag="v0.20.1"
           url="https://github.com/mozilla/sccache/releases/download/$tag/sccache-$tag-x86_64-unknown-linux-musl.tar.gz"
           ok=0
           for i in 1 2 3; do
-            if curl -fsSL --retry 2 --retry-delay 3 "$url" -o /tmp/sccache.tar.gz; then
-              if tar -xzf /tmp/sccache.tar.gz -C /tmp 2>/dev/null; then
-                bin="$(find /tmp -maxdepth 2 -name sccache -type f 2>/dev/null | head -1)"
-                if [[ -n "$bin" ]]; then
-                  install -m755 "$bin" /usr/bin/sccache && ok=1 && break
-                fi
-              fi
+            if curl -fsSL --retry 2 "$url" -o /tmp/s.tar.gz && tar -xzf /tmp/s.tar.gz -C /tmp 2>/dev/null; then
+              bin="$(find /tmp -maxdepth 2 -name sccache -type f | head -1)"
+              if [[ -n "$bin" ]]; then install -m755 "$bin" /usr/bin/sccache && ok=1 && break; fi
             fi
-            echo "下载 sccache $tag 尝试 $i/3 失败，重试"
           done
-          if [[ "$ok" == "1" ]]; then
-            sccache --version
-          else
-            echo "::warning::sccache $tag 获取失败，回退系统版（可能 0.19，缓存收益打折）"
-            sccache --version 2>/dev/null || echo "::warning::无 sccache，将无缓存编译"
-          fi
+          if [[ "$ok" == "1" ]]; then sccache --version; else echo "::warning::sccache 0.20.1 获取失败，用系统版"; sccache --version; fi
+          echo "SCCACHE_AVAILABLE=$([[ "$ok" == "1" ]] && echo true || echo false)" >> "$GITHUB_ENV"
 
-      - name: 安装 rustup 与 Zed 需要的工具链
-        run: |
-          chown -R builder:builder "$GITHUB_WORKSPACE"
-          # 以 builder 身份装到 /home/builder/.cargo：rustup 的 shim 与 cargo bin
-          # 都在该前缀下，root 装会留下不可写属主，后续 cargo 写入失败。
-          #
-          # 显式指定版本与目标，不依赖 rust-toolchain.toml：该文件在 zed/ 子目录，
-          # 而此时源码还没 clone，rustup show 在 workspace 根读不到它。
-          # Zed 1.31/1.32 的 rust-toolchain.toml 要求：
-          #   1.100.0 + wasm32-wasip2 / wasm32-unknown-unknown / x86_64-musl
-          runuser -u builder -- env HOME=/home/builder bash -c '
-            set -e
-            curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain 1.100.0
-            R=/home/builder/.cargo/bin/rustup
-            # 只装真正需要的目标。x86_64-unknown-linux-musl 用于官方
-            # remote_server（musl 静态），我们不编它，装了纯浪费且可能失败。
-            $R target add --toolchain 1.100.0 wasm32-wasip2 wasm32-unknown-unknown
-            $R default 1.100.0
-            /home/builder/.cargo/bin/rustc --version
-            /home/builder/.cargo/bin/rustup target list --installed
-          '
-
-      - name: 解析版本
+      - name: 解析版本并克隆源码
         id: ver
         env:
           GH_TOKEN: ${{ github.token }}
@@ -187,6 +156,13 @@ jobs:
           [[ -n "$ver" ]] || { echo "::error::无法确定版本"; exit 1; }
           echo "version=$ver" >> "$GITHUB_OUTPUT"
           echo "目标版本: $ver"
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+          runuser -u builder -- env HOME=/home/builder bash -c "
+            set -e
+            cd '$GITHUB_WORKSPACE'
+            git clone 'https://github.com/${ZED_REPO}.git' zed
+            cd zed && git checkout '$ver' && echo Checked out '$ver'
+          "
 
       - name: 判断是否需要构建
         id: need
@@ -196,20 +172,13 @@ jobs:
           ver="${{ steps.ver.outputs.version }}"
           existing="$(gh release view "v3-${ver}" -R "$GITHUB_REPOSITORY" --json tagName --jq '.tagName' 2>/dev/null || true)"
           if [[ "${{ inputs.force_rebuild }}" == "true" ]]; then
-            echo "手动强制重建"
-            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "手动强制重建"; echo "skip=false" >> "$GITHUB_OUTPUT"
           elif [[ -n "$existing" ]]; then
-            echo "Release v3-${ver} 已存在，跳过"
-            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Release v3-${ver} 已存在，跳过"; echo "skip=true" >> "$GITHUB_OUTPUT"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
-      # ---------------- 编译缓存 ----------------
-      # 三层缓存，命中优先级由高到低：
-      #   1. 产物缓存：同指纹直接跳过整轮编译（秒级完成）
-      #   2. sccache：跨版本复用已编译 crate（增量 10–30 分钟）
-      #   3. target 目录：cargo 增量，指纹变化时也能省掉未变 crate
       - name: 恢复 sccache 与 cargo 缓存
         if: steps.need.outputs.skip != 'true'
         id: cache
@@ -219,34 +188,9 @@ jobs:
             /home/builder/.cache/sccache
             /home/builder/.cargo/registry
             /home/builder/.cargo/git
-          # key 里带 run_id：每次运行的缓存内容都不同（sccache 累积新对象），
-# 用固定 key 会导致首次保存后 cache-hit 永远为 true、save 步骤被跳过，
-# 缓存冻结在第一次的状态，后续新增的编译对象永远进不了缓存。
-# restore-keys 用前缀匹配，保证总能命中最近一次（不管哪个 run）的缓存。
           key: zed-sccache-${{ runner.os }}-v1-${{ github.run_id }}
           restore-keys: |
             zed-sccache-${{ runner.os }}-v1-
-
-      # 不缓存 target 目录：Zed 全量 target 约 15GB，而 ubuntu-latest 只有
-      # 14GB 可用磁盘，光恢复就可能把盘撑满（上游 issue 记录过 Linux 因
-      # 磁盘被平台回收 exit 143）。target 的增量收益交给 sccache 承担——
-      # 它是压缩对象存储，同样跳过未变 crate 的 codegen，体积小得多。
-
-      - name: 注入 v3 到 makepkg.conf（C/C++ 依赖用）
-        run: |
-          # /etc/makepkg.conf 属 root，build.sh 以 builder 跑改不了，这里先改好。
-          # 用 [^ "]+ 而非 [^ ]+：值在引号内结尾（CFLAGS="... -march=x86-64"），
-          # 只排除空格会把收尾引号一起吃掉，写坏配置。
-          sed -i -E 's/-march=[^ "]+/-march=x86-64-v3/g' /etc/makepkg.conf
-          sed -i -E 's/-mtune=[^ "]+/-mtune=generic/g' /etc/makepkg.conf
-          grep -E '^CFLAGS=' /etc/makepkg.conf
-          grep -q 'march=x86-64-v3' /etc/makepkg.conf || { echo "::error::makepkg.conf 注入 v3 失败"; exit 1; }
-
-      - name: 修复缓存属主（restore 以 root 写入，builder 需可写）
-        if: steps.need.outputs.skip != 'true'
-        run: |
-          install -d -o builder -g builder /home/builder/.cache/sccache 2>/dev/null || true
-          chown -R builder:builder /home/builder/.cache /home/builder/.cargo /tmp/zedg-build 2>/dev/null || true
 
       - name: 构建
         if: steps.need.outputs.skip != 'true'
@@ -254,45 +198,30 @@ jobs:
         env:
           ZED_VERSION: ${{ steps.ver.outputs.version }}
           TARGET_LANG: ${{ inputs.lang || 'zh-CN' }}
-          WORK: /tmp/zedg-build
-          SCCACHE_DIR: /home/builder/.cache/sccache
-          CARGO_HOME: /home/builder/.cargo
+          WORK: ${{ github.workspace }}/build-work
           FORCE_REBUILD: ${{ inputs.force_rebuild == true && '1' || '0' }}
         run: |
-          mkdir -p /tmp/zedg-build
-          chown -R builder:builder /tmp/zedg-build
-          cp -a scripts /tmp/zedg-build/
-          chown -R builder:builder /tmp/zedg-build
-          # rustup 的 shim 在 /home/builder/.cargo/bin，必须显式入 PATH，
-          # 否则 build.sh 里的 rustc/cargo/sccache 全找不到
-          # 默认 shell 带 -e：build.sh 非零退出会立刻终止本步骤，后面的退出码
-          # 捕获与日志回显都执行不到。先 set +e 关闭，手动判退出码。
+          mkdir -p "$WORK"; chown -R builder:builder "$WORK"
+          cp -a scripts "$WORK"/ ; chown -R builder:builder "$WORK"
+          install -d -o builder -g builder /home/builder/.cache/sccache 2>/dev/null || true
+          chown -R builder:builder /home/builder/.cache /home/builder/.cargo 2>/dev/null || true
           set +e
           runuser -u builder -- env \
             HOME=/home/builder \
-            PATH="/home/builder/.cargo/bin:$PATH" \
-            ZED_VERSION="$ZED_VERSION" \
-            TARGET_LANG="$TARGET_LANG" \
-            WORK="$WORK" \
-            SCCACHE_DIR="$SCCACHE_DIR" \
-            CARGO_HOME="$CARGO_HOME" \
-            FORCE_REBUILD="$FORCE_REBUILD" \
+            PATH="/home/builder/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+            ZED_VERSION="$ZED_VERSION" TARGET_LANG="$TARGET_LANG" \
+            WORK="$WORK" SCCACHE_DIR="$SCCACHE_DIR" \
+            CARGO_HOME=/home/builder/.cargo FORCE_REBUILD="$FORCE_REBUILD" \
             SCCACHE_CACHE_SIZE="$SCCACHE_CACHE_SIZE" \
-            bash /tmp/zedg-build/scripts/build.sh > /tmp/build.log 2>&1
-          BUILD_EXIT=$?
+            bash "$WORK/scripts/build.sh" 2>&1 | tee /tmp/build.log
+          BUILD_EXIT=${PIPESTATUS[0]}
           set -e
           echo "=== build.sh 退出码: $BUILD_EXIT ==="
-          echo "=== build.sh 输出（末 80 行）==="
-          tail -80 /tmp/build.log 2>/dev/null || echo "build.log 不存在"
-          [[ "$BUILD_EXIT" -eq 0 ]] || exit "$BUILD_EXIT"
-
-          # build-info.txt 由 build.sh 写，作为后续步骤（安装测试/发布）的入参
-          grep -E '^(SKIPPED|VERSION|SHA|PKG|V3_PROBE|NSTR)=' /tmp/zedg-build/build-info.txt \
+          [[ "$BUILD_EXIT" -eq 0 ]] || { tail -100 /tmp/build.log; exit "$BUILD_EXIT"; }
+          grep -E '^(SKIPPED|VERSION|SHA|PKG|V3_PROBE|NSTR|AVX_HITS)=' "$WORK/build-info.txt" \
             | tee -a "$GITHUB_OUTPUT" || true
 
       - name: 保存 sccache
-        # cache-hit 恒为 false（key 带 run_id），所以每轮都会把最新对象写回。
-        # 用 always() 保证即使构建失败也保存已完成部分的编译对象。
         if: always() && steps.need.outputs.skip != 'true'
         uses: actions/cache/save@v4
         with:
@@ -305,36 +234,34 @@ jobs:
       - name: 安装测试
         if: steps.need.outputs.skip != 'true' && steps.build.outputs.SKIPPED != 'true'
         run: |
-          pkg="/tmp/zedg-build/${{ steps.build.outputs.PKG }}"
+          pkg="$GITHUB_WORKSPACE/build-work/${{ steps.build.outputs.PKG }}"
           [[ -f "$pkg" ]] || { echo "::error::未找到产物"; exit 1; }
           pacman -U --noconfirm "$pkg"
           pacman -Q zed
-          # 二进制存在且动态依赖全解析（漏声明 depends 会在此暴露）
           [[ -x /usr/bin/zed ]] || { echo "::error::/usr/bin/zed 缺失"; exit 1; }
           missing="$(ldd /usr/bin/zed | grep -i 'not found' || true)"
           [[ -z "$missing" ]] || { echo "::error::未解析依赖"; echo "$missing"; exit 1; }
           echo "安装与动态依赖均正常"
 
       - name: 上传产物
-        if: steps.need.outputs.skip != 'true'
+        if: steps.need.outputs.skip != 'true' && steps.build.outputs.SKIPPED != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: zed-${{ steps.ver.outputs.version }}
-          path: /tmp/zedg-build/*.pkg.tar.zst
+          path: ${{ github.workspace }}/build-work/*.pkg.tar.zst
           if-no-files-found: error
           retention-days: 7
 
       - name: 发布 Release
-        if: steps.need.outputs.skip != 'true' && inputs.publish != false
+        if: steps.need.outputs.skip != 'true' && steps.build.outputs.SKIPPED != 'true' && inputs.publish != false
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           git config --global --add safe.directory '*'
           ver="${{ steps.ver.outputs.version }}"
-          pkg="$(basename "$(ls /tmp/zedg-build/*.pkg.tar.zst | head -1)")"
+          pkg="$(basename "$(ls "$GITHUB_WORKSPACE"/build-work/*.pkg.tar.zst | head -1)")"
           [[ -n "$pkg" ]] || { echo "::error::未找到产物"; exit 1; }
           tag="v3-${ver}"
-          # 同 tag 先删后建（幂等）
           if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release delete "$tag" -R "$GITHUB_REPOSITORY" --yes --cleanup-tag
           fi
@@ -342,21 +269,23 @@ jobs:
             --title "Zed ${ver} (zh-CN, x86-64-v3)" \
             --notes "上游 zed-industries/zed @ ${ver}
           汉化数据来自 x6nux-oss/zed-globalization i18n 分支（不重新翻译）
-          编译：cachyos-v3 容器，RUSTFLAGS=-C target-cpu=x86-64-v3，上游 thin LTO
+          编译：cachyos-v3 容器（系统库亦为 v3）+ -C target-cpu=x86-64-v3
+          官方 profile（thin LTO + zed codegen-units=1）
           自动更新：已禁用（ZED_UPDATE_EXPLANATION）
 
           安装：
           sudo pacman -U $pkg
 
-          v3 探针：${{ steps.build.outputs.V3_PROBE }}（ok = 已生成 AVX/FMA 指令）
-          译文条目：${{ steps.build.outputs.NSTR || '复用缓存产物' }}" \
-            "/tmp/zedg-build/$pkg"
+          v3 探针：${{ steps.build.outputs.V3_PROBE }}
+          AVX 指令数：${{ steps.build.outputs.AVX_HITS }}
+          译文条目：${{ steps.build.outputs.NSTR }}" \
+            "$GITHUB_WORKSPACE/build-work/$pkg"
 
           {
             echo "## Zed ${ver} (v3) 构建完成"
             echo ""
             echo "- 产物：\`$pkg\`"
             echo "- v3 探针：\`${{ steps.build.outputs.V3_PROBE }}\`"
+            echo "- AVX 指令数：${{ steps.build.outputs.AVX_HITS }}"
             echo "- 译文条目：${{ steps.build.outputs.NSTR }}"
-            echo "- 安装：\`sudo pacman -U <release-asset>\`"
           } >> "$GITHUB_STEP_SUMMARY"

@@ -24,6 +24,9 @@ I18N_REPO="${I18N_REPO:-x6nux-oss/zed-globalization}"
 I18N_REF="${I18N_REF:-i18n}"
 TARGET_LANG="${TARGET_LANG:-zh-CN}"
 WORK="${WORK:-/tmp/zedg-build}"
+# 源码目录：workflow 已经 clone 好并 checkout 到指定 tag。若未提供，
+# 则自己 clone 到 $WORK/zed。
+ZED_SRC="${ZED_SRC:-$(dirname "$WORK")/zed}"
 FORCE_REBUILD="${FORCE_REBUILD:-0}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -46,28 +49,23 @@ PKGVER="${ZED_VERSION#v}"; PKGVER="${PKGVER//-/_}"
 PKG_NAME="zed-${PKGVER}-1-x86_64.pkg.tar.zst"
 
 # ---------------------------------------------------------------- 2. 源码
-# 一律按 tag 检出。失败重试仍带 tag——绝不回退默认分支，否则 SHA 与译文
-# 版本目录对不上，编出来是原版英文。
-clone_zed() {
-  rm -rf zed
-  git clone --depth 1 --branch "$ZED_VERSION" "https://github.com/${ZED_REPO}.git" zed \
-    || { warn "首次 clone 失败，重试"; sleep 3; \
-         git clone --depth 1 --branch "$ZED_VERSION" "https://github.com/${ZED_REPO}.git" zed; }
-}
-if [[ ! -d zed/.git ]]; then
-  log "克隆 Zed $ZED_VERSION"; clone_zed
-else
-  log "复用已有源码目录"
-  git -C zed fetch --depth 1 origin tag "$ZED_VERSION" --no-tags 2>/dev/null || true
-  if ! git -C zed checkout -f "$ZED_VERSION" 2>/dev/null; then
-    log "本地无该 tag，重新克隆"; clone_zed
+# workflow 会先把仓库 clone 并 checkout 到目标 tag（$ZED_SRC）。
+# 若不存在则回退到自己 clone——同样必须带 tag，否则 SHA 与译文版本错配。
+if [[ -d "$ZED_SRC/.git" ]]; then
+  log "使用已就绪的源码目录: $ZED_SRC"
+  ACTUAL_TAG="$(git -C "$ZED_SRC" describe --tags --exact-match 2>/dev/null || true)"
+  if [[ -n "$ACTUAL_TAG" ]]; then
+    log "源码 tag: $ACTUAL_TAG"
+    [[ "$ACTUAL_TAG" == "$ZED_VERSION" ]] || warn "源码 tag $ACTUAL_TAG 与目标 $ZED_VERSION 不同"
   fi
-  git -C zed reset --hard
-  git -C zed clean -fdx -e target -e Cargo.lock
+else
+  log "克隆 Zed $ZED_VERSION 到 $ZED_SRC"
+  rm -rf "$ZED_SRC"
+  git clone --depth 1 --branch "$ZED_VERSION" "https://github.com/${ZED_REPO}.git" "$ZED_SRC" \
+    || { warn "首次 clone 失败，重试"; sleep 3; \
+         git clone --depth 1 --branch "$ZED_VERSION" "https://github.com/${ZED_REPO}.git" "$ZED_SRC"; }
 fi
-ZED_SHA="$(git -C zed rev-parse HEAD)"
-git -C zed describe --tags --exact-match 2>/dev/null | grep -qx "$ZED_VERSION" \
-  || warn "无法确认 checkout 出的就是 $ZED_VERSION"
+ZED_SHA="$(git -C "$ZED_SRC" rev-parse HEAD)"
 log "Zed SHA: $ZED_SHA"
 
 # ---------------------------------------------------------------- 3. 译文
@@ -112,9 +110,9 @@ fi
 # codegen-units=1（Cargo.toml 默认是 16），换来 3–8% 运行时性能，代价是
 # 主 crate 编译更慢。目标是性能，值得。
 log "注入 x86-64-v3 与官方 bundle profile"
-if [[ -f zed/.cargo/bundle-config.toml ]]; then
+if [[ -f "$ZED_SRC/.cargo/bundle-config.toml" ]]; then
   # 官方 bundle-config 的 [target.'cfg(all())'] 段存在则追加，否则补一段
-  python3 - "$WORK/zed/.cargo/bundle-config.toml" <<'PYEOF'
+  python3 - "$ZED_SRC/.cargo/bundle-config.toml" <<'PYEOF'
 import re, sys
 p = sys.argv[1]
 s = open(p, encoding="utf-8").read()
@@ -136,7 +134,7 @@ PYEOF
   log "使用官方 bundle-config.toml（含 codegen-units=1）"
 else
   warn "无 bundle-config.toml，回退到 config.toml 注入"
-  python3 - "$WORK/zed/.cargo/config.toml" <<'PYEOF'
+  python3 - "$ZED_SRC/.cargo/config.toml" <<'PYEOF'
 import re, sys
 p = sys.argv[1]
 s = open(p, encoding="utf-8").read()
@@ -152,7 +150,7 @@ print("已处理 config.toml")
 PYEOF
   CARGO_CFG=""
 fi
-grep -A2 "cfg(all())" zed/.cargo/bundle-config.toml 2>/dev/null | grep rustflags || true
+grep -A2 "cfg(all())" "$ZED_SRC/.cargo/bundle-config.toml" 2>/dev/null | grep rustflags || true
 
 # C/C++ 依赖走 makepkg.conf，由 workflow 以 root 预先改好，这里只校验。
 if grep -q 'march=x86-64-v3' /etc/makepkg.conf 2>/dev/null; then
@@ -185,13 +183,13 @@ fi
 # ---------------------------------------------------------------- 6. 汉化
 log "替换源码字符串"
 set +e
-(cd zed && python3 "$SCRIPT_DIR/zedl10n_replace.py" \
+(cd "$ZED_SRC" && python3 "$SCRIPT_DIR/zedl10n_replace.py" \
   --input "$TRANS_FILE" --source-root . --do-not-translate "$DNT_FILE") 2>&1 | tail -5
 REPLACE_EXIT=${PIPESTATUS[0]}
 set -e
 [[ "$REPLACE_EXIT" -eq 0 ]] || die "字符串替换失败（退出码 $REPLACE_EXIT）"
 
-CHANGED="$(cd zed && git status --porcelain | wc -l || true)"
+CHANGED="$(cd "$ZED_SRC" && git status --porcelain | wc -l || true)"
 log "被替换的文件数: $CHANGED"
 [[ "$CHANGED" -gt 100 ]] || die "仅改动 $CHANGED 个文件，译文与源码不匹配"
 
@@ -199,7 +197,7 @@ log "被替换的文件数: $CHANGED"
 # 编译前把所有前提条件验证一遍（几十秒），任何一项不满足立即退出——
 # 绝不让一轮 2 小时的编译因为一个可提前发现的问题白跑。
 log "运行预检"
-export WORK SCRIPT_DIR CARGO_CFG
+export WORK SCRIPT_DIR CARGO_CFG ZED_SRC
 if ! bash "$SCRIPT_DIR/preflight.sh"; then
   die "预检未通过，中止编译（未消耗编译时间）"
 fi
@@ -223,7 +221,7 @@ export CARGO_INCREMENTAL=0
 # ---------------------------------------------------------------- 8. 编译
 # 关键：zed 与 cli 是两个独立的 package，`-p cli` 不含 zed crate。
 # 官方 bundle-linux:129-130 就是分两次编：先 -p zed --bin zed，再 -p cli。
-cd zed
+cd "$ZED_SRC"
 # RELEASE_VERSION 会被 option_env! 编进二进制（cli/main.rs 的 --version）。
 # channel 不用环境变量：release_channel/src/lib.rs 是 include_str! 直接读
 # crates/zed/RELEASE_CHANNEL 文件（clone 的 stable tag 里该文件已是 stable）。
@@ -285,6 +283,25 @@ fi
 [[ -f target/release/zed ]] || die "未产出 target/release/zed"
 [[ -f target/release/cli ]] || die "未产出 target/release/cli"
 
+# 终极验证：直接检查编出来的二进制里有没有 AVX 指令。
+# 这才是「v3 是否真的生效」的唯一铁证——config 合并语义、--config 行为
+# 都可能推断错，但二进制里的指令骗不了人。
+# 判据用 AVX 系指令的统称（vmov* 是 AVX 最基础的内存搬运，只要开了 AVX
+# 就几乎必然出现），不只看浮点运算指令——Zed 是 GUI/字符串程序，
+# 浮点 SIMD 本来就少，只看 vfmadd 会误判。
+if command -v objdump >/dev/null; then
+  # 统计 VEX 编码的指令（v 前缀的 SSE/AVX 指令，如 vmovdqu/vpcmpeqb/vaddps）
+  V3_HITS="$(objdump -d target/release/zed 2>/dev/null \
+    | grep -cE '\s(vmov|vpcmpeq|vpxor|vadd|vmul|vfmadd|vpbroadcast|vpshuf)[a-z0-9]*\s' || true)"
+  V3_HITS="${V3_HITS:-0}"
+  log "二进制中的 AVX(VEX 编码) 指令数: $V3_HITS"
+  if [[ "$V3_HITS" -lt 10 ]]; then
+    warn "AVX 指令仅 $V3_HITS 条，v3 很可能未生效"
+    die "v3 疑似未生效。检查 .cargo/bundle-config.toml 是否被 cargo 采用"
+  fi
+  log "确认：产物含 $V3_HITS 条 AVX 指令，v3 生效"
+fi
+
 if [[ "${RUSTC_WRAPPER:-}" == "sccache" ]]; then
   sccache -s 2>/dev/null | grep -E 'Compile requests|Cache hits|Cache misses|Hit rate' || true
 fi
@@ -296,8 +313,8 @@ cd "$WORK"
 #   zed   → lib/zed/zed-editor    (/usr/lib/zed/zed-editor)
 log "组装 pacman 包"
 PKG="$WORK/pkg"; rm -rf "$PKG"
-install -Dm755 zed/target/release/cli "$PKG/usr/bin/zed"
-install -Dm755 zed/target/release/zed "$PKG/usr/lib/zed/zed-editor"
+install -Dm755 "$ZED_SRC/target/release/cli" "$PKG/usr/bin/zed"
+install -Dm755 "$ZED_SRC/target/release/zed" "$PKG/usr/lib/zed/zed-editor"
 
 # strip 照官方 bundle-linux:190-191
 if command -v llvm-objcopy >/dev/null; then
@@ -322,8 +339,8 @@ log "strip 后二进制校验通过（ELF 头/可执行位完好）"
 # 图标与 desktop：官方用 crates/zed/resources/zed.desktop.in + envsubst
 ICON="$PKG/usr/share/icons/hicolor"
 mkdir -p "$ICON/512x512/apps" "$ICON/1024x1024/apps" "$PKG/usr/share/applications"
-cp zed/crates/zed/resources/app-icon.png   "$ICON/512x512/apps/zed.png" 2>/dev/null || true
-cp zed/crates/zed/resources/app-icon@2x.png "$ICON/1024x1024/apps/zed.png" 2>/dev/null || true
+cp "$ZED_SRC/crates/zed/resources/app-icon.png"   "$ICON/512x512/apps/zed.png" 2>/dev/null || true
+cp "$ZED_SRC/crates/zed/resources/app-icon@2x.png" "$ICON/1024x1024/apps/zed.png" 2>/dev/null || true
 cat > "$PKG/usr/share/applications/dev.zed.Zed.desktop" <<'DESKTOP'
 [Desktop Entry]
 Version=1.0
